@@ -111,6 +111,7 @@ APP_MEMORY_PID=0
 APP_MEMORY_MB=0
 APP_MEMORY_NAME=""
 APP_MEMORY_LARGEST_MB=0
+APP_MEMORY_LARGEST_PID=0
 APP_MEMORY_LARGEST_NAME=""
 SUSTAINED_LAST_EPOCH=0
 SUSTAINED_NEW=0
@@ -906,16 +907,16 @@ update_sustained_cpu() {
 # started in a terminal all count toward the app they work for. Each app is
 # reported once until it falls clearly below the limit.
 update_app_memory() {
-  local limit pid mb name largest_mb largest_name key
+  local limit pid mb name largest_mb largest_pid largest_name key
   typeset -A reported
   limit=$(( PHYSICAL_MB * APP_MEMORY_PERCENT / 100 ))
-  APP_MEMORY_NEW=0 APP_MEMORY_HIGH=0 APP_MEMORY_KEY="" APP_MEMORY_PID=0 APP_MEMORY_MB=0 APP_MEMORY_NAME="" APP_MEMORY_LARGEST_MB=0 APP_MEMORY_LARGEST_NAME=""
+  APP_MEMORY_NEW=0 APP_MEMORY_HIGH=0 APP_MEMORY_KEY="" APP_MEMORY_PID=0 APP_MEMORY_MB=0 APP_MEMORY_NAME="" APP_MEMORY_LARGEST_MB=0 APP_MEMORY_LARGEST_PID=0 APP_MEMORY_LARGEST_NAME=""
   # Largest app first. Processes of other users have no footprint and stand alone.
-  while IFS=$'\t' read -r mb pid name largest_mb largest_name; do
+  while IFS=$'\t' read -r mb pid name largest_mb largest_pid largest_name; do
     [[ "$mb" == <-> ]] || continue
     if (( APP_MEMORY_PID == 0 )); then
       APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
-      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
+      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_PID=$largest_pid APP_MEMORY_LARGEST_NAME="$largest_name"
     fi
     key="$pid:$name"
     (( limit > 0 && mb >= limit * 4 / 5 )) || continue
@@ -923,7 +924,7 @@ update_app_memory() {
       reported[$key]=1
     elif (( mb >= limit && APP_MEMORY_NEW == 0 )); then
       APP_MEMORY_NEW=1 APP_MEMORY_KEY="$key" APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
-      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
+      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_PID=$largest_pid APP_MEMORY_LARGEST_NAME="$largest_name"
     fi
     (( mb < limit )) || APP_MEMORY_HIGH=1
   done < <({ print -r -- "$1"; print -r -- "--- ps ---"; print -r -- "$PROCESS_SNAPSHOT_DATA"; } | awk '
@@ -934,9 +935,9 @@ update_app_memory() {
       sub(/.*\//, "", name); names[$1]=name
       owner=($1 in app) ? app[$1] : $1
       total[owner]+=$4
-      if ($4+0 >= peak[owner]+0) {peak[owner]=$4; peak_name[owner]=name}
+      if ($4+0 >= peak[owner]+0) {peak[owner]=$4; peak_pid[owner]=$1; peak_name[owner]=name}
     }
-    END {for (owner in total) printf "%d\t%s\t%s\t%d\t%s\n", total[owner]/1024, owner, (owner in names ? names[owner] : peak_name[owner]), peak[owner]/1024, peak_name[owner]}
+    END {for (owner in total) printf "%d\t%s\t%s\t%d\t%s\t%s\n", total[owner]/1024, owner, (owner in names ? names[owner] : peak_name[owner]), peak[owner]/1024, peak_pid[owner], peak_name[owner]}
   ' | sort -nr | head -n 20)
   APP_MEMORY_REPORTED=("${(@kv)reported}")
 }
@@ -1596,6 +1597,20 @@ capture_detailed_state() {
     print -r -- "thermal_scope=pmset-reported-warnings; fan RPM and temperature are not measured"
   } >| "$detail"
 
+}
+
+# What fills the largest process of a large app: memory kinds, then object
+# classes. Comparing two captures shows what keeps growing. Counts only, no content.
+capture_app_memory_detail() {
+  local output="$1" pid="$2"
+  (( pid > 0 )) || return 0
+  {
+    print -r -- "captured=$(timestamp) pid=$pid name=$APP_MEMORY_LARGEST_NAME uptime=$("$PS_BIN" -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"
+    print -r -- "--- memory by kind ---"
+    /usr/bin/perl -e 'alarm shift; exec @ARGV' 20 /usr/bin/footprint "$pid" 2>/dev/null | head -n 30
+    print -r -- "--- objects by class: count, bytes, average, class ---"
+    /usr/bin/perl -e 'alarm shift; exec @ARGV' 40 /usr/bin/heap -s "$pid" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/' | head -n 400 | cut -c1-160
+  } >| "$output"
 }
 
 capture_process_sample() {
@@ -2380,6 +2395,9 @@ run_incident_capture() {
   NETWORK_PATH_EXTERNAL_STATUS="unknown"
   capture_incident_network_changes "$CURRENT_INCIDENT_DIR"
   capture_detailed_state "$CURRENT_INCIDENT_DIR" "start"
+  if [[ ",$reason," == *,app-memory-high,* ]]; then
+    capture_app_memory_detail "$CURRENT_INCIDENT_DIR/app-memory-detail.txt" "$APP_MEMORY_LARGEST_PID"
+  fi
   if (( SUSTAINED_PID > 0 )); then
     capture_process_sample "$CURRENT_INCIDENT_DIR" 1 "$SUSTAINED_PID" "$SUSTAINED_CPU" sustained-cpu || true
   fi

@@ -115,7 +115,7 @@ defaults delete com.apple.Safari IncludeInternalDebugMenu
 
 ## 사고 기록과 한계
 
-사고 자료는 설치 위치의 `data/incidents/`에 저장된다. `timeline.tsv`와 `diagnosis.txt`가 요약이며, 프로세스·Safari lifecycle, macOS resource report, 제한된 프로세스 sample이 추가될 수 있다. `*-processes.tsv`는 모든 프로세스의 CPU·실제 메모리·스레드·포트·에너지, `*-disk.tsv`와 `*-network.tsv`는 같은 2초의 디스크·네트워크 사용량, `*-safari-tabs.tsv`는 탭 목록이다. 디스크는 본인 계정의 프로세스만 읽을 수 있다. 같은 문제는 사라졌다가 다시 생길 때까지 한 번만 기록한다. CPU 부하와 네트워크 실패는 별개 증거로 다루며 동시 발생만으로 인과를 판단하지 않는다. 프로세스 측정 실패도 네트워크 감지·진단을 막지 않는다.
+사고 자료는 설치 위치의 `data/incidents/`에 저장된다. `timeline.tsv`와 `diagnosis.txt`가 요약이며, 프로세스·Safari lifecycle, macOS resource report, 제한된 프로세스 sample이 추가될 수 있다. `*-processes.tsv`는 모든 프로세스의 CPU·실제 메모리·스레드·포트·에너지, `*-disk.tsv`와 `*-network.tsv`는 같은 2초의 디스크·네트워크 사용량, `*-safari-tabs.tsv`는 탭 목록이다. 메모리가 커진 앱은 `app-memory-detail.txt`에 메모리 종류와 객체 개수를 남긴다. 디스크는 본인 계정의 프로세스만 읽을 수 있다. 같은 문제는 사라졌다가 다시 생길 때까지 한 번만 기록한다. CPU 부하와 네트워크 실패는 별개 증거로 다루며 동시 발생만으로 인과를 판단하지 않는다. 프로세스 측정 실패도 네트워크 감지·진단을 막지 않는다.
 
 프로세스 부모 관계는 같은 표본 안에서만 해석한다. Safari 종료 관측은 정상 종료·강제 종료·크래시를 구분하지 않는다. `memory_pressure`의 free percentage는 Activity Monitor의 메모리 압력 그래프가 아니다. `pmset` 전원 경고를 기록하지만 팬 RPM·온도는 직접 측정하지 않는다.
 
