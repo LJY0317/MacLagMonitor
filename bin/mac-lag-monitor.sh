@@ -105,6 +105,8 @@ OWNS_PID_FILE=0
 typeset -gA SUSTAINED_SINCE SUSTAINED_REPORTED APP_MEMORY_REPORTED
 PHYSICAL_MB=$(( $(sysctl -n hw.memsize 2>/dev/null || print 0) / 1048576 ))
 APP_MEMORY_NEW=0
+APP_MEMORY_HIGH=0
+APP_MEMORY_KEY=""
 APP_MEMORY_PID=0
 APP_MEMORY_MB=0
 APP_MEMORY_NAME=""
@@ -112,6 +114,7 @@ APP_MEMORY_LARGEST_MB=0
 APP_MEMORY_LARGEST_NAME=""
 SUSTAINED_LAST_EPOCH=0
 SUSTAINED_NEW=0
+SUSTAINED_KEY=""
 SUSTAINED_PID=0
 SUSTAINED_CPU=0
 SUSTAINED_MINUTES=0
@@ -869,25 +872,25 @@ collect_vm_metrics() {
 }
 
 # Any process that keeps a core busy across every sample matters, whatever its
-# name. Each one is reported once until it calms down.
+# name. Each one is reported once until it calms down. An unreported one goes first.
 update_sustained_cpu() {
-  local now pid cpu executable key since
+  local now pid cpu executable key since new
   typeset -A current reported
   now="$(epoch_now)"
   # A long gap means sleep or a stopped monitor, not continuous work.
   (( now - SUSTAINED_LAST_EPOCH > 1200 )) && SUSTAINED_SINCE=()
   SUSTAINED_LAST_EPOCH=$now
-  SUSTAINED_NEW=0 SUSTAINED_PID=0 SUSTAINED_CPU=0 SUSTAINED_MINUTES=0 SUSTAINED_EXECUTABLE=""
+  SUSTAINED_NEW=0 SUSTAINED_KEY="" SUSTAINED_PID=0 SUSTAINED_CPU=0 SUSTAINED_MINUTES=0 SUSTAINED_EXECUTABLE=""
   while IFS=$'\t' read -r pid cpu executable; do
     [[ -n "$pid" ]] || continue
     key="$pid:$executable"
     since="${SUSTAINED_SINCE[$key]:-$now}"
     current[$key]=$since
     (( now - since >= SUSTAINED_CPU_SECONDS )) || continue
-    [[ -n "${SUSTAINED_REPORTED[$key]:-}" ]] || SUSTAINED_NEW=1
-    reported[$key]=1
-    if (( (now - since) / 60 > SUSTAINED_MINUTES )); then
-      SUSTAINED_PID=$pid SUSTAINED_CPU=$cpu SUSTAINED_EXECUTABLE="$executable"
+    new=1
+    [[ -z "${SUSTAINED_REPORTED[$key]:-}" ]] || { new=0; reported[$key]=1; }
+    if (( new > SUSTAINED_NEW || (new == SUSTAINED_NEW && (now - since) / 60 > SUSTAINED_MINUTES) )); then
+      SUSTAINED_NEW=$new SUSTAINED_KEY="$key" SUSTAINED_PID=$pid SUSTAINED_CPU=$cpu SUSTAINED_EXECUTABLE="$executable"
       SUSTAINED_MINUTES=$(( (now - since) / 60 ))
     fi
   done < <(print -r -- "$PROCESS_SNAPSHOT_DATA" | awk -v limit="$SUSTAINED_CPU_THRESHOLD" '
@@ -906,7 +909,7 @@ update_app_memory() {
   local limit pid mb name largest_mb largest_name key
   typeset -A reported
   limit=$(( PHYSICAL_MB * APP_MEMORY_PERCENT / 100 ))
-  APP_MEMORY_NEW=0 APP_MEMORY_PID=0 APP_MEMORY_MB=0 APP_MEMORY_NAME="" APP_MEMORY_LARGEST_MB=0 APP_MEMORY_LARGEST_NAME=""
+  APP_MEMORY_NEW=0 APP_MEMORY_HIGH=0 APP_MEMORY_KEY="" APP_MEMORY_PID=0 APP_MEMORY_MB=0 APP_MEMORY_NAME="" APP_MEMORY_LARGEST_MB=0 APP_MEMORY_LARGEST_NAME=""
   # Largest app first. Processes of other users have no footprint and stand alone.
   while IFS=$'\t' read -r mb pid name largest_mb largest_name; do
     [[ "$mb" == <-> ]] || continue
@@ -915,14 +918,14 @@ update_app_memory() {
       APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
     fi
     key="$pid:$name"
-    if (( limit > 0 && mb >= limit )); then
-      if [[ -z "${APP_MEMORY_REPORTED[$key]:-}" && $APP_MEMORY_NEW == 0 ]]; then
-        APP_MEMORY_NEW=1 APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
-        APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
-        reported[$key]=1
-      fi
+    (( limit > 0 && mb >= limit * 4 / 5 )) || continue
+    if [[ -n "${APP_MEMORY_REPORTED[$key]:-}" ]]; then
+      reported[$key]=1
+    elif (( mb >= limit && APP_MEMORY_NEW == 0 )); then
+      APP_MEMORY_NEW=1 APP_MEMORY_KEY="$key" APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
+      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
     fi
-    [[ -n "${APP_MEMORY_REPORTED[$key]:-}" ]] && (( mb >= limit * 4 / 5 )) && reported[$key]=1
+    (( mb < limit )) || APP_MEMORY_HIGH=1
   done < <({ print -r -- "$1"; print -r -- "--- ps ---"; print -r -- "$PROCESS_SNAPSHOT_DATA"; } | awk '
     $0 == "--- ps ---" {rows=1; next}
     !rows {app[$1]=$3; next}
@@ -1223,11 +1226,11 @@ determine_trigger_flags() {
     (( $(integer_value "$WEBKIT_MAX_MB") >= INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD )) && trigger_flags+=("webkit-process-high")
     (( $(integer_value "$WINDOWSERVER_CPU") >= INCIDENT_WINDOWSERVER_CPU_THRESHOLD )) && trigger_flags+=("windowserver-high")
     (( $(integer_value "$WEBKIT_HOT_CPU") >= INCIDENT_WEBKIT_CPU_THRESHOLD )) && trigger_flags+=("webkit-cpu-high")
-    if (( SUSTAINED_NEW == 1 )); then
+    if (( SUSTAINED_PID > 0 )); then
       context_flags+=("sustained-cpu")
       trigger_flags+=("sustained-cpu")
     fi
-    if (( APP_MEMORY_NEW == 1 )); then
+    if (( APP_MEMORY_HIGH == 1 )); then
       context_flags+=("app-memory-high")
       trigger_flags+=("app-memory-high")
     fi
@@ -2463,7 +2466,9 @@ handle_trigger_state() {
 
   for flag in "${(@k)present}"; do
     case "$flag" in
-      manual-test|internet-down|monitor-sample-stall|sustained-cpu|app-memory-high) candidates+=("$flag"); immediate=1 ;;
+      manual-test|internet-down|monitor-sample-stall) candidates+=("$flag"); immediate=1 ;;
+      sustained-cpu) (( SUSTAINED_NEW == 0 )) || { candidates+=("$flag"); immediate=1; } ;;
+      app-memory-high) (( APP_MEMORY_NEW == 0 )) || { candidates+=("$flag"); immediate=1; } ;;
       os-memory-pressure-critical)
         [[ -f "$STATE_DIR/episode-memory.active" ]] || { candidates+=("$flag"); immediate=1; }
         ;;
@@ -2483,6 +2488,9 @@ handle_trigger_state() {
   if (( count >= CONSECUTIVE_TRIGGER_SAMPLES )); then
     [[ -z "${present[os-memory-pressure-critical]:-}" ]] || print -r -- "$(timestamp)" >| "$STATE_DIR/episode-memory.active"
     mark_episode_flags "$flags"
+    # Marked here, not when first seen, so one that appears during a capture still gets its own.
+    (( SUSTAINED_NEW == 0 )) || SUSTAINED_REPORTED[$SUSTAINED_KEY]=1
+    (( APP_MEMORY_NEW == 0 )) || APP_MEMORY_REPORTED[$APP_MEMORY_KEY]=1
     run_incident_capture "${(j:,:)${(@o)candidates}}"
   fi
 }
