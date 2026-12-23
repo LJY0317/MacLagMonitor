@@ -24,6 +24,7 @@ SAFARI_LIFECYCLE_FILE="${DATA_DIR}/safari-lifecycle.tsv"
 SAFARI_LIFECYCLE_STATE="${STATE_DIR}/safari-lifecycle.state"
 SERVICE_LOG="${LOG_DIR}/service.log"
 PID_FILE="${STATE_DIR}/monitor.pid"
+EPISODE_FILE="${STATE_DIR}/episodes.tsv"
 CURL_BIN="${MLM_CURL_BIN:-/usr/bin/curl}"
 PS_BIN="${MLM_PS_BIN:-/bin/ps}"
 TOP_BIN="${MLM_TOP_BIN:-/usr/bin/top}"
@@ -61,12 +62,10 @@ source "$CONFIG_FILE"
 : "${SYSTEM_LOG_TEMP_MAX_MB:=8}"
 : "${SYSTEM_LOG_OUTPUT_MAX_MB:=2}"
 : "${PERFORMANCE_EPISODE_RECOVERY_SAMPLES:=3}"
-: "${REPORTCRASH_CPU_THRESHOLD:=30}"
-: "${CORESYMBOLICATION_CPU_THRESHOLD:=15}"
-: "${MEDIAANALYSISD_CPU_THRESHOLD:=100}"
-: "${MOBILEASSETD_CPU_THRESHOLD:=80}"
-: "${REPLAYD_CPU_THRESHOLD:=40}"
 : "${SYSTEM_LOAD_PER_LOGICAL_CPU_THRESHOLD:=2}"
+: "${SUSTAINED_CPU_THRESHOLD:=80}"
+: "${SUSTAINED_CPU_SECONDS:=600}"
+: "${SAFARI_TAB_CAPTURE:=domain}"
 : "${SAMPLE_STALL_TRIGGER_SECONDS:=10}"
 : "${SAFARI_DIAGNOSTICS_ENABLED:=1}"
 : "${SAFARI_FAULT_EXTRACT_MAX_KB:=256}"
@@ -76,9 +75,6 @@ source "$CONFIG_FILE"
 : "${HISTORY_SIZE_LIMIT_MB:=20}"
 : "${MACOS_RESOURCE_REPORT_MAX_KB:=256}"
 : "${REBOOT_POSTMORTEM_ROWS:=40}"
-: "${DOMAIN_CORRELATION_MAX_INCIDENTS:=10}"
-: "${DOMAIN_CORRELATION_MIN_REPEAT:=2}"
-: "${DOMAIN_CORRELATION_TOP_RESULTS:=5}"
 : "${PROCESS_CONTEXT_TOP_CPU_COUNT:=3}"
 : "${PROCESS_CONTEXT_TOP_RSS_COUNT:=3}"
 : "${PROCESS_CONTEXT_PARENT_DEPTH:=3}"
@@ -106,6 +102,13 @@ TRIGGER_FLAGS=""
 SLEEP_PID=0
 LOG_CAPTURE_PID=0
 OWNS_PID_FILE=0
+typeset -gA SUSTAINED_SINCE SUSTAINED_REPORTED
+SUSTAINED_LAST_EPOCH=0
+SUSTAINED_NEW=0
+SUSTAINED_PID=0
+SUSTAINED_CPU=0
+SUSTAINED_MINUTES=0
+SUSTAINED_EXECUTABLE=""
 MACOS_RESOURCE_FOUND=0
 MACOS_WEBKIT_RESOURCE_FOUND=0
 MACOS_RESOURCE_REPORT_PATH=""
@@ -114,19 +117,6 @@ MACOS_RESOURCE_PID=""
 MACOS_RESOURCE_CPU=""
 MACOS_RESOURCE_FOOTPRINT=""
 MACOS_RESOURCE_STACK_HINT=""
-DOMAIN_CORRELATION_FOUND=0
-DOMAIN_CORRELATION_TOP_DOMAIN=""
-DOMAIN_CORRELATION_TOP_COUNT=0
-DOMAIN_CORRELATION_TOP_HOT_COUNT=0
-DOMAIN_CORRELATION_TOP_ACTIVE_COUNT=0
-DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS=0
-DOMAIN_CORRELATION_STRENGTH="none"
-PID_DOMAIN_MATCH_FOUND=0
-PID_DOMAIN_MATCH_PID=""
-PID_DOMAIN_MATCH_DOMAIN=""
-PID_DOMAIN_MATCH_EVIDENCE=""
-PID_DOMAIN_MATCH_ACTIVE=0
-PID_DOMAIN_MATCH_STRENGTH="none"
 NETWORK_PATH_CLASSIFICATION="not-captured"
 NETWORK_PATH_GATEWAY_STATUS="unknown"
 NETWORK_PATH_EXTERNAL_STATUS="unknown"
@@ -871,17 +861,57 @@ collect_vm_metrics() {
   is_number "$SWAP_USED_MB" || SWAP_USED_MB="unknown"
 }
 
+# Any process that keeps a core busy across every sample matters, whatever its
+# name. Each one is reported once until it calms down.
+update_sustained_cpu() {
+  local now pid cpu executable key since
+  typeset -A current reported
+  now="$(epoch_now)"
+  # A long gap means sleep or a stopped monitor, not continuous work.
+  (( now - SUSTAINED_LAST_EPOCH > 1200 )) && SUSTAINED_SINCE=()
+  SUSTAINED_LAST_EPOCH=$now
+  SUSTAINED_NEW=0 SUSTAINED_PID=0 SUSTAINED_CPU=0 SUSTAINED_MINUTES=0 SUSTAINED_EXECUTABLE=""
+  while IFS=$'\t' read -r pid cpu executable; do
+    [[ -n "$pid" ]] || continue
+    key="$pid:$executable"
+    since="${SUSTAINED_SINCE[$key]:-$now}"
+    current[$key]=$since
+    (( now - since >= SUSTAINED_CPU_SECONDS )) || continue
+    [[ -n "${SUSTAINED_REPORTED[$key]:-}" ]] || SUSTAINED_NEW=1
+    reported[$key]=1
+    if (( (now - since) / 60 > SUSTAINED_MINUTES )); then
+      SUSTAINED_PID=$pid SUSTAINED_CPU=$cpu SUSTAINED_EXECUTABLE="$executable"
+      SUSTAINED_MINUTES=$(( (now - since) / 60 ))
+    fi
+  done < <(print -r -- "$PROCESS_SNAPSHOT_DATA" | awk -v limit="$SUSTAINED_CPU_THRESHOLD" '
+    $3+0 >= limit && $1 ~ /^[0-9]+$/ {
+      name=$6; for (i=7; i<=NF; i++) name=name " " $i
+      print $1 "\t" $3 "\t" name
+    }')
+  SUSTAINED_SINCE=("${(@kv)current}")
+  SUSTAINED_REPORTED=("${(@kv)reported}")
+}
+
 collect_process_metrics() {
   local ps_data ps_exit valid_rows total_rows
   ps_data="$("$PS_BIN" -axo pid=,ppid=,%cpu=,rss=,etime=,comm= 2>/dev/null)"
   ps_exit=$?
+  # Replace RSS with footprint, which also counts compressed and swapped pages.
+  # macOS exposes it only for the user's own processes; others keep their RSS.
+  ps_data="$({ "$NATIVE_BIN" footprints 2>/dev/null; print -r -- "--- ps ---"; print -r -- "$ps_data"; } | awk '
+    $0 == "--- ps ---" {rows=1; next}
+    !rows {footprint[$1]=$2; next}
+    ($1 in footprint) && match($0, /^[ ]*[0-9]+[ ]+[0-9]+[ ]+[0-9.]+[ ]+/) {
+      head=substr($0, 1, RLENGTH); tail=substr($0, RLENGTH+1); sub(/^[0-9]+/, "", tail)
+      print head footprint[$1] tail; next
+    }
+    {print}')"
   PROCESS_SNAPSHOT_DATA="$ps_data"
   read -r total_rows valid_rows SAFARI_GROUP_MB WEBKIT_TOTAL_MB WEBKIT_MAX_MB WEBKIT_MAX_PID \
     WINDOWSERVER_CPU WINDOWSERVER_MB AUX_APP_1_MB AUX_APP_2_MB \
-    SAFARI_PID SAFARI_UPTIME SAFARI_START_ID WEBKIT_PROCESS_COUNT REPORTCRASH_CPU \
-    CORESYMBOLICATION_CPU CONTENT_FILTER_CPU CONTENT_FILTER_RUNNING WEBKIT_HOT_CPU \
-    WEBKIT_HOT_PID WEBKIT_HOT_MB MEDIAANALYSISD_CPU MOBILEASSETD_CPU \
-    REPLAYD_CPU WATCH_PROCESS_COUNT WATCH_PROCESS_CPU WATCH_PROCESS_MB \
+    SAFARI_PID SAFARI_UPTIME SAFARI_START_ID WEBKIT_PROCESS_COUNT \
+    CONTENT_FILTER_CPU CONTENT_FILTER_RUNNING WEBKIT_HOT_CPU \
+    WEBKIT_HOT_PID WEBKIT_HOT_MB WATCH_PROCESS_COUNT WATCH_PROCESS_CPU WATCH_PROCESS_MB \
     WATCH_PROCESS_HOT_CPU WATCH_PROCESS_HOT_PID WATCH_PROCESS_HOT_MB <<< "$(print -r -- "$ps_data" | awk \
       -v aux1="$AUX_APP_1_PROCESS_REGEX" \
       -v aux2="$AUX_APP_2_PROCESS_REGEX" \
@@ -907,12 +937,7 @@ collect_process_metrics() {
       watch_count++; watch_cpu += $3; watch_kb += $4
       if ($3 > watch_cpu_max) {watch_cpu_max=$3; watch_cpu_pid=$1; watch_cpu_kb=$4}
     }
-    /\/ReportCrash$/ {report_cpu += $3}
-    /\/coresymbolicationd$/ {symbol_cpu += $3}
     filter_re != "" && $0 ~ filter_re {filter_cpu += $3; filter_running=1}
-    /\/mediaanalysisd$/ {mediaanalysis_cpu += $3}
-    /\/mobileassetd$/ {mobileasset_cpu += $3}
-    /\/replayd$/ {replay_cpu += $3}
     END {
       if (safari_start != "") {
         dash_count=split(safari_start, dash, "-"); split(dash[dash_count], clock, ":")
@@ -922,13 +947,12 @@ collect_process_metrics() {
         else start_age=(clock[1]*60)+clock[2]
       } else start_age="-"
       if (safari_uptime == "") safari_uptime="-"
-      printf "%d %d %.1f %.1f %.1f %d %.1f %.1f %.1f %.1f %d %s %s %d %.1f %.1f %.1f %d %.1f %d %.1f %.1f %.1f %.1f %d %.1f %.1f %.1f %d %.1f\n",
+      printf "%d %d %.1f %.1f %.1f %d %.1f %.1f %.1f %.1f %d %s %s %d %.1f %d %.1f %d %.1f %d %.1f %.1f %.1f %d %.1f\n",
         total+0, valid+0, safari/1024, webkit/1024, webkit_max/1024, webkit_pid+0,
         window_cpu+0, window_kb/1024, aux1_kb/1024, aux2_kb/1024,
         safari_pid+0, safari_uptime, start_age, webkit_count+0,
-        report_cpu+0, symbol_cpu+0, filter_cpu+0, filter_running+0,
+        filter_cpu+0, filter_running+0,
         webkit_cpu_max+0, webkit_cpu_pid+0, webkit_cpu_kb/1024,
-        mediaanalysis_cpu+0, mobileasset_cpu+0, replay_cpu+0,
         watch_count+0, watch_cpu+0, watch_kb/1024,
         watch_cpu_max+0, watch_cpu_pid+0, watch_cpu_kb/1024
     }')"
@@ -948,12 +972,13 @@ collect_process_metrics() {
     SAFARI_GROUP_MB=unknown; WEBKIT_TOTAL_MB=unknown; WEBKIT_MAX_MB=unknown; WEBKIT_MAX_PID=unknown
     WINDOWSERVER_CPU=unknown; WINDOWSERVER_MB=unknown; AUX_APP_1_MB=unknown; AUX_APP_2_MB=unknown
     SAFARI_PID=0; SAFARI_UPTIME=unknown; SAFARI_START_ID=unknown; WEBKIT_PROCESS_COUNT=unknown
-    REPORTCRASH_CPU=unknown; CORESYMBOLICATION_CPU=unknown; CONTENT_FILTER_CPU=unknown; CONTENT_FILTER_RUNNING=unknown
-    WEBKIT_HOT_CPU=unknown; WEBKIT_HOT_PID=unknown; WEBKIT_HOT_MB=unknown; MEDIAANALYSISD_CPU=unknown
-    MOBILEASSETD_CPU=unknown; REPLAYD_CPU=unknown; WATCH_PROCESS_COUNT=unknown; WATCH_PROCESS_CPU=unknown
+    CONTENT_FILTER_CPU=unknown; CONTENT_FILTER_RUNNING=unknown
+    WEBKIT_HOT_CPU=unknown; WEBKIT_HOT_PID=unknown; WEBKIT_HOT_MB=unknown
+    WATCH_PROCESS_COUNT=unknown; WATCH_PROCESS_CPU=unknown
     WATCH_PROCESS_MB=unknown; WATCH_PROCESS_HOT_CPU=unknown; WATCH_PROCESS_HOT_PID=unknown; WATCH_PROCESS_HOT_MB=unknown
     return 0
   fi
+  update_sustained_cpu
   if [[ "$SAFARI_PID" != "0" && "$SAFARI_START_ID" == <-> ]]; then
     local observation_epoch
     observation_epoch="$(epoch_now)"
@@ -1014,9 +1039,11 @@ record_process_context() {
   [[ "$depth" == <-> ]] || depth=3
   (( cpu_count > 0 || rss_count > 0 )) || return
   (( depth >= 0 )) || depth=0
-  header=$'captured_at\tsnapshot_id\tselection\tpid\tppid\tcpu_pct\trss_kb\tetime\texecutable\tparent_chain_scope'
+  header=$'captured_at\tsnapshot_id\tselection\tpid\tppid\tcpu_pct\tmemory_kb\tetime\texecutable\tparent_chain_scope'
   target="$PROCESS_CONTEXT_FILE"
   [[ -n "$CURRENT_INCIDENT_DIR" ]] && target="$CURRENT_INCIDENT_DIR/process-context.tsv"
+  # A regenerable buffer: start again when its columns changed.
+  [[ ! -s "$target" || "$(head -n 1 "$target")" == "$header" ]] || rm -f -- "$target"
   ensure_tsv_header "$target" "$header" || return
   print -r -- "$PROCESS_SNAPSHOT_DATA" | awk -v ts="$captured_at" -v sid="$snapshot_id" -v cpu_limit="$cpu_count" -v rss_limit="$rss_count" -v parent_depth="$depth" -v max_rows="$PROCESS_CONTEXT_MAX_ROWS" -v watch_pid="${WATCH_PROCESS_HOT_PID:-}" '
     function command_name(   i, value) {
@@ -1043,7 +1070,7 @@ record_process_context() {
         best=""; best_value=-1
         for (i=1; i<=count; i++) { pid=order[i]; if (!rss_used[pid] && rss[pid] > best_value) { best=pid; best_value=rss[pid] } }
         if (best == "") break
-        rss_used[best]=1; selected[best]=1; roots[best]=1; roles[best]=(roles[best] ? roles[best] ";" : "") "top_rss_" rank
+        rss_used[best]=1; selected[best]=1; roots[best]=1; roles[best]=(roles[best] ? roles[best] ";" : "") "top_memory_" rank
       }
       # Traverse only the immutable initial target set. Parents never become
       # new roots, so configured depth is a real upper bound.
@@ -1150,25 +1177,9 @@ determine_trigger_flags() {
     (( $(integer_value "$WEBKIT_MAX_MB") >= INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD )) && trigger_flags+=("webkit-process-high")
     (( $(integer_value "$WINDOWSERVER_CPU") >= INCIDENT_WINDOWSERVER_CPU_THRESHOLD )) && trigger_flags+=("windowserver-high")
     (( $(integer_value "$WEBKIT_HOT_CPU") >= INCIDENT_WEBKIT_CPU_THRESHOLD )) && trigger_flags+=("webkit-cpu-high")
-    if (( $(integer_value "$REPORTCRASH_CPU") >= REPORTCRASH_CPU_THRESHOLD )); then
-      context_flags+=("crashreporter-high")
-      trigger_flags+=("crashreporter-high")
-    fi
-    if (( $(integer_value "$CORESYMBOLICATION_CPU") >= CORESYMBOLICATION_CPU_THRESHOLD )); then
-      context_flags+=("coresymbolication-high")
-      trigger_flags+=("coresymbolication-high")
-    fi
-    if (( $(integer_value "$MEDIAANALYSISD_CPU") >= MEDIAANALYSISD_CPU_THRESHOLD )); then
-      context_flags+=("mediaanalysisd-high")
-      trigger_flags+=("mediaanalysisd-high")
-    fi
-    if (( $(integer_value "$MOBILEASSETD_CPU") >= MOBILEASSETD_CPU_THRESHOLD )); then
-      context_flags+=("mobileassetd-high")
-      trigger_flags+=("mobileassetd-high")
-    fi
-    if (( $(integer_value "$REPLAYD_CPU") >= REPLAYD_CPU_THRESHOLD )); then
-      context_flags+=("replayd-high")
-      trigger_flags+=("replayd-high")
+    if (( SUSTAINED_NEW == 1 )); then
+      context_flags+=("sustained-cpu")
+      trigger_flags+=("sustained-cpu")
     fi
   fi
   if [[ -n "${LOAD_1M:-}" ]] && (( $(integer_value "$LOAD_1M") >= LOGICAL_CPU_COUNT * SYSTEM_LOAD_PER_LOGICAL_CPU_THRESHOLD )); then
@@ -1194,7 +1205,7 @@ determine_trigger_flags() {
 }
 
 summary_header() {
-  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\treportcrash_cpu_pct\tcoresymbolication_cpu_pct\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tmediaanalysisd_cpu_pct\tmobileassetd_cpu_pct\treplayd_cpu_pct\tprocess_snapshot_status\tflags'
+  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tsustained_cpu_pid\tsustained_cpu_pct\tsustained_cpu_minutes\tprocess_snapshot_status\tflags'
 }
 
 detection_header() {
@@ -1269,7 +1280,7 @@ collect_and_write_snapshot() {
     TRIGGER_FLAGS+="monitor-sample-stall"
   fi
   if [[ -n "$destination" ]]; then
-    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${REPORTCRASH_CPU}${tab}${CORESYMBOLICATION_CPU}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${MEDIAANALYSISD_CPU}${tab}${MOBILEASSETD_CPU}${tab}${REPLAYD_CPU}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
+    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
     ensure_tsv_header "$destination" "$(summary_header)" || return
     print -r -- "$line" >> "$destination"
   else
@@ -1286,358 +1297,54 @@ collect_and_write_snapshot() {
   fi
 }
 
-capture_safari_domains() {
-  local output="$1"
-  if (( CAPTURE_SAFARI_DOMAINS != 1 )); then
-    print -r -- "disabled" >| "$output"
+# One Apple Event per property keeps this fast with many tabs. A paused or hung
+# Safari never answers, so the whole query has a hard deadline.
+capture_safari_tabs() {
+  local output="$1" query_status=0
+  if [[ "$SAFARI_TAB_CAPTURE" != (domain|full) ]]; then
+    print -r -- "status=disabled" >| "$output"
     return
   fi
-
-  osascript -l JavaScript 2>/dev/null <<'JXA' >| "$output"
-const safari = Application('Safari');
-const lines = [];
-function hostname(rawURL) {
-  try {
-    return new URL(rawURL).hostname.toLowerCase();
-  } catch (e) {
-    const match = String(rawURL || '').match(/^[A-Za-z]+:\/\/([^\/?#]+)/);
-    return match ? match[1].toLowerCase() : '';
-  }
+  if (( ${SAFARI_PID:-0} == 0 )); then
+    print -r -- "status=safari-not-running" >| "$output"
+    return
+  fi
+  /usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/osascript -l JavaScript - "$SAFARI_TAB_CAPTURE" 2>/dev/null <<'JXA' >| "$output"
+const secret = /token|secret|passw|pwd|auth|session|sess|sid$|otp|signature|^sig$|^code$|api_?key|credential|ticket|jwt|saml|assertion/i;
+function maskPairs(text) {
+  return text.split('&').map(pair => {
+    const at = pair.indexOf('=');
+    return at > 0 && secret.test(pair.slice(0, at)) ? pair.slice(0, at) + '=[masked]' : pair;
+  }).join('&');
 }
-try {
-  safari.windows().forEach((w, wi) => {
-    let activeURL = '';
-    try { activeURL = w.currentTab().url() || ''; } catch (e) {}
-    w.tabs().forEach((t, ti) => {
-      let url = '';
-      let title = '';
-      let webProcessPID = '-';
-      try { url = t.url() || ''; } catch (e) {}
-      try { title = t.name() || ''; } catch (e) {}
-      const domain = hostname(url);
-      const match = title.match(/\[WP\s+([0-9]+)\]/);
-      if (match) webProcessPID = match[1];
-      if (domain) lines.push(`window=${wi + 1}\ttab=${ti + 1}\tactive=${url === activeURL ? 1 : 0}\tdomain=${domain}\twebprocess_pid=${webProcessPID}`);
+function host(url) {
+  const match = url.match(/^[a-z][a-z0-9+.-]*:\/\/(?:[^\/?#@]*@)?([^\/?#:]+)/i);
+  return match ? match[1].toLowerCase() : '';
+}
+function detail(url) {
+  const parts = url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^\/?#@]*@/i, '$1').match(/^([^?#]*)(\?[^#]*)?(#.*)?$/);
+  if (!parts) return '';
+  return (parts[1] + (parts[2] ? '?' + maskPairs(parts[2].slice(1)) : '') + (parts[3] ? '#' + maskPairs(parts[3].slice(1)) : '')).slice(0, 2000);
+}
+const clean = value => String(value || '').replace(/[\t\r\n]+/g, ' ').slice(0, 300);
+function run(argv) {
+  const full = argv[0] === 'full', safari = Application('Safari');
+  const urls = safari.windows.tabs.url(), names = safari.windows.tabs.name(), windows = safari.windows;
+  const lines = ['window\ttab\tcurrent\twebprocess_pid\tdomain\turl\ttitle'];
+  urls.forEach((tabs, w) => {
+    let current = 0;
+    try { current = windows[w].currentTab.index(); } catch (e) {}
+    tabs.forEach((value, t) => {
+      const url = String(value || ''), title = clean((names[w] || [])[t]), pid = title.match(/\[WP\s+([0-9]+)\]/);
+      lines.push([w + 1, t + 1, current === t + 1 ? 1 : 0, pid ? pid[1] : '-', host(url) || '-', full ? detail(url) || '-' : '-', full ? title || '-' : '-'].join('\t'));
     });
   });
-} catch (e) {}
-lines.join('\n');
+  return lines.join('\n');
+}
 JXA
-  [[ -s "$output" ]] || print -r -- "no-readable-safari-tabs" >| "$output"
-}
-
-generate_cross_incident_domain_correlation() {
-  local incident_dir="$1" reason="$2" output
-  output="$incident_dir/domain-correlation.txt"
-  local dir file line domain tab=$'\t' count hot active ratio relevance current_relevant=0
-  local scanned=0 with_domains=0 repeated=0 top_count=0 top_hot=0 top_active=0
-  local top_domain="" strength="none"
-  local -a recent_dirs domain_files hot_files candidates sorted_candidates
-  typeset -A counts hot_counts active_counts seen hot_seen active_seen
-
-  DOMAIN_CORRELATION_FOUND=0
-  DOMAIN_CORRELATION_TOP_DOMAIN=""
-  DOMAIN_CORRELATION_TOP_COUNT=0
-  DOMAIN_CORRELATION_TOP_HOT_COUNT=0
-  DOMAIN_CORRELATION_TOP_ACTIVE_COUNT=0
-  DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS=0
-  DOMAIN_CORRELATION_STRENGTH="none"
-
-  if (( CAPTURE_SAFARI_DOMAINS != 1 )); then
-    print -r -- "disabled-by-privacy-setting" >| "$output"
-    return
-  fi
-
-  if [[ "$reason" == *safari-high* || "$reason" == *webkit-process-high* || "$reason" == *webkit-cpu-high* ]] || (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
-    current_relevant=1
-  else
-    hot_files=("$incident_dir"/hot-webkit-*-safari-domains.txt(N.))
-    (( ${#hot_files} > 0 )) && current_relevant=1
-  fi
-  if (( current_relevant == 0 )); then
-    print -r -- "not-applicable-no-webkit-evidence" >| "$output"
-    return
-  fi
-
-  recent_dirs=("${(@f)$(find "$INCIDENTS_DIR" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null | sort -r | head -n "$DOMAIN_CORRELATION_MAX_INCIDENTS")}")
-  for dir in "${recent_dirs[@]}"; do
-    [[ -d "$dir" ]] || continue
-    relevance=0
-    if [[ "$dir" == "$incident_dir" ]]; then
-      relevance=1
-    elif [[ -f "$dir/metadata.txt" ]] && /usr/bin/grep -Eq '^reason=.*(safari-high|webkit-process-high|webkit-cpu-high)' "$dir/metadata.txt" 2>/dev/null; then
-      relevance=1
-    elif [[ -f "$dir/diagnosis.txt" ]] && /usr/bin/grep -Eq '^(classification|primary_suspect)=.*webkit' "$dir/diagnosis.txt" 2>/dev/null; then
-      relevance=1
-    else
-      hot_files=("$dir"/hot-webkit-*-safari-domains.txt(N.))
-      (( ${#hot_files} > 0 )) && relevance=1
-    fi
-    (( relevance == 1 )) || continue
-    (( scanned++ ))
-
-    seen=()
-    hot_seen=()
-    active_seen=()
-    domain_files=("$dir"/*-safari-domains.txt(N.))
-    for file in "${domain_files[@]}"; do
-      [[ -f "$file" ]] || continue
-      while IFS= read -r line; do
-        [[ "$line" == *"domain="* ]] || continue
-        domain="${line##*domain=}"
-        domain="${domain%%$'\t'*}"
-        [[ -n "$domain" ]] || continue
-        seen[$domain]=1
-        [[ "${file:t}" == hot-webkit-* ]] && hot_seen[$domain]=1
-        if [[ "$line" == *$'\tactive=1\t'* || "$line" == active=1$'\t'* ]]; then
-          active_seen[$domain]=1
-        fi
-      done < "$file"
-    done
-
-    if (( ${#seen} > 0 )); then
-      (( with_domains++ ))
-      for domain in ${(k)seen}; do
-        counts[$domain]=$(( ${counts[$domain]:-0} + 1 ))
-      done
-      for domain in ${(k)hot_seen}; do
-        hot_counts[$domain]=$(( ${hot_counts[$domain]:-0} + 1 ))
-      done
-      for domain in ${(k)active_seen}; do
-        active_counts[$domain]=$(( ${active_counts[$domain]:-0} + 1 ))
-      done
-    fi
-  done
-
-  for domain in ${(k)counts}; do
-    count=${counts[$domain]:-0}
-    hot=${hot_counts[$domain]:-0}
-    active=${active_counts[$domain]:-0}
-    (( count >= DOMAIN_CORRELATION_MIN_REPEAT )) || continue
-    (( repeated++ ))
-    candidates+=("${count}${tab}${hot}${tab}${active}${tab}${domain}")
-    if (( count > top_count || (count == top_count && hot > top_hot) || (count == top_count && hot == top_hot && active > top_active) )); then
-      top_count=$count
-      top_hot=$hot
-      top_active=$active
-      top_domain="$domain"
-    fi
-  done
-
-  if (( top_count >= DOMAIN_CORRELATION_MIN_REPEAT && with_domains > 0 )); then
-    ratio=$(( top_count * 100 / with_domains ))
-    if (( top_active >= 2 && ratio >= 50 )); then
-      strength="medium"
-    elif (( top_hot >= 2 && ratio >= 50 )); then
-      strength="low-medium"
-    else
-      strength="low"
-    fi
-    DOMAIN_CORRELATION_FOUND=1
-    DOMAIN_CORRELATION_TOP_DOMAIN="$top_domain"
-    DOMAIN_CORRELATION_TOP_COUNT=$top_count
-    DOMAIN_CORRELATION_TOP_HOT_COUNT=$top_hot
-    DOMAIN_CORRELATION_TOP_ACTIVE_COUNT=$top_active
-    DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS=$with_domains
-    DOMAIN_CORRELATION_STRENGTH="$strength"
-  fi
-
-  {
-    print -r -- "MacLagMonitor cross-incident Safari domain correlation"
-    print -r -- "generated=$(timestamp)"
-    print -r -- "incidents_scanned=$scanned"
-    print -r -- "incidents_with_readable_domains=$with_domains"
-    print -r -- "minimum_repeat=$DOMAIN_CORRELATION_MIN_REPEAT"
-    print -r -- "repeated_domain_count=$repeated"
-    if (( DOMAIN_CORRELATION_FOUND == 1 )); then
-      ratio=$(( DOMAIN_CORRELATION_TOP_COUNT * 100 / DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS ))
-      print -r -- "top_candidate_domain=$DOMAIN_CORRELATION_TOP_DOMAIN"
-      print -r -- "top_candidate_incident_count=$DOMAIN_CORRELATION_TOP_COUNT"
-      print -r -- "top_candidate_incident_ratio_pct=$ratio"
-      print -r -- "top_candidate_hot_capture_count=$DOMAIN_CORRELATION_TOP_HOT_COUNT"
-      print -r -- "top_candidate_active_tab_count=$DOMAIN_CORRELATION_TOP_ACTIVE_COUNT"
-      print -r -- "top_candidate_association_strength=$DOMAIN_CORRELATION_STRENGTH"
-    else
-      print -r -- "top_candidate_domain=none"
-    fi
-    print -r -- ""
-    print -r -- "top_repeated_candidates:"
-    if (( ${#candidates} == 0 )); then
-      print -r -- "none"
-    else
-      sorted_candidates=("${(@f)$(printf '%s\n' "${candidates[@]}" | sort -t $'\t' -k1,1nr -k2,2nr -k3,3nr -k4,4 | head -n "$DOMAIN_CORRELATION_TOP_RESULTS")}")
-      for line in "${sorted_candidates[@]}"; do
-        IFS=$'\t' read -r count hot active domain <<< "$line"
-        ratio=$(( with_domains > 0 ? count * 100 / with_domains : 0 ))
-        print -r -- "domain=$domain incidents=${count}/${with_domains} ratio_pct=$ratio hot_captures=$hot active_tab_incidents=$active"
-      done
-    fi
-    print -r -- ""
-    print -r -- "limits=반복 등장은 연관 후보일 뿐 원인 증명이 아님. 오래 열어 둔 공통 탭도 반복될 수 있으므로 macOS resource report·PID·종료 후 회복 증거와 함께 해석해야 함"
-  } >| "$output"
-}
-
-generate_webkit_pid_domain_correlation() {
-  local incident_dir="$1" output
-  output="$incident_dir/pid-domain-correlation.txt"
-  local file line pid domain active evidence key count active_count score top_score=-1
-  local source_line target_pid target_evidence_value tab=$'\t'
-  local -a domain_files candidates sorted_candidates target_rows
-  typeset -A target_evidence match_counts active_counts
-
-  PID_DOMAIN_MATCH_FOUND=0
-  PID_DOMAIN_MATCH_PID=""
-  PID_DOMAIN_MATCH_DOMAIN=""
-  PID_DOMAIN_MATCH_EVIDENCE=""
-  PID_DOMAIN_MATCH_ACTIVE=0
-  PID_DOMAIN_MATCH_STRENGTH="none"
-
-  if (( CAPTURE_SAFARI_DOMAINS != 1 )); then
-    print -r -- "disabled-by-privacy-setting" >| "$output"
-    return
-  fi
-
-  if [[ -f "$incident_dir/metadata.txt" ]]; then
-    while IFS= read -r line; do
-      case "$line" in
-        trigger_webkit_max_pid=*)
-          pid="${line#*=}"
-          [[ "$pid" == <-> && "$pid" -gt 0 ]] || continue
-          target_evidence[$pid]="trigger-max-memory"
-          ;;
-        trigger_webkit_hot_pid=*)
-          pid="${line#*=}"
-          [[ "$pid" == <-> && "$pid" -gt 0 ]] || continue
-          if [[ "${target_evidence[$pid]:-}" != *"trigger-hot-cpu"* ]]; then
-            target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}trigger-hot-cpu"
-          fi
-          ;;
-      esac
-    done < "$incident_dir/metadata.txt"
-  fi
-
-  if [[ -f "$incident_dir/webkit-hot-samples.txt" ]]; then
-    while IFS= read -r line; do
-      [[ "$line" == webkit_pid=* ]] || continue
-      pid="${line#*=}"
-      [[ "$pid" == <-> && "$pid" -gt 0 ]] || continue
-      if [[ "${target_evidence[$pid]:-}" != *"hot-sample"* ]]; then
-        target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}hot-sample"
-      fi
-    done < "$incident_dir/webkit-hot-samples.txt"
-  fi
-
-  if [[ -f "$incident_dir/timeline.tsv" ]]; then
-    while IFS=$'\t' read -r pid evidence; do
-      [[ "$pid" == <-> && "$pid" -gt 0 && -n "$evidence" ]] || continue
-      if [[ "${target_evidence[$pid]:-}" != *"$evidence"* ]]; then
-        target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}$evidence"
-      fi
-    done < <(awk -F '\t' -v mem="$INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD" -v cpu="$WEBKIT_CPU_SAMPLE_THRESHOLD" '
-NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
-    function value(name) {return col[name] ? $(col[name]) : ""}
-      NR > 1 && NF == columns {
-        if (value("webkit_max_mb") ~ /^[0-9]+(\.[0-9]+)?$/ && value("webkit_max_pid") ~ /^[0-9]+$/ && value("webkit_max_mb")+0 >= mem && value("webkit_max_pid")+0 > 0) print value("webkit_max_pid") "\ttimeline-high-memory"
-        if (value("webkit_hot_cpu_pct") ~ /^[0-9]+(\.[0-9]+)?$/ && value("webkit_hot_pid") ~ /^[0-9]+$/ && value("webkit_hot_cpu_pct")+0 >= cpu && value("webkit_hot_pid")+0 > 0) print value("webkit_hot_pid") "\ttimeline-hot-cpu"
-      }
-    ' "$incident_dir/timeline.tsv" 2>/dev/null | sort -u)
-  fi
-
-  if (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )) && [[ "$MACOS_RESOURCE_PID" == <-> ]] && (( MACOS_RESOURCE_PID > 0 )); then
-    pid="$MACOS_RESOURCE_PID"
-    if [[ "${target_evidence[$pid]:-}" != *"macos-resource"* ]]; then
-      target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}macos-resource"
-    fi
-  fi
-
-  if [[ "${WEBKIT_MAX_PID:-0}" == <-> ]] && (( WEBKIT_MAX_PID > 0 )); then
-    pid="$WEBKIT_MAX_PID"
-    if [[ "${target_evidence[$pid]:-}" != *"end-max-memory"* ]]; then
-      target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}end-max-memory"
-    fi
-  fi
-  if [[ "${WEBKIT_HOT_PID:-0}" == <-> ]] && (( WEBKIT_HOT_PID > 0 )); then
-    pid="$WEBKIT_HOT_PID"
-    if [[ "${target_evidence[$pid]:-}" != *"end-hot-cpu"* ]]; then
-      target_evidence[$pid]="${target_evidence[$pid]:+${target_evidence[$pid]},}end-hot-cpu"
-    fi
-  fi
-
-  domain_files=("$incident_dir"/*-safari-domains.txt(N.))
-  for file in "${domain_files[@]}"; do
-    [[ -f "$file" ]] || continue
-    while IFS= read -r line; do
-      [[ "$line" == *$'\t'webprocess_pid=* ]] || continue
-      pid="${line##*webprocess_pid=}"
-      [[ "$pid" == <-> ]] || continue
-      evidence="${target_evidence[$pid]:-}"
-      [[ -n "$evidence" ]] || continue
-      domain="${line##*domain=}"
-      domain="${domain%%$'\t'*}"
-      [[ -n "$domain" ]] || continue
-      active="${line##*active=}"
-      active="${active%%$'\t'*}"
-      [[ "$active" == "1" ]] || active=0
-      key="${pid}${tab}${domain}"
-      match_counts[$key]=$(( ${match_counts[$key]:-0} + 1 ))
-      active_counts[$key]=$(( ${active_counts[$key]:-0} + active ))
-    done < "$file"
-  done
-
-  for key in ${(k)match_counts}; do
-    pid="${key%%$'\t'*}"
-    domain="${key#*$'\t'}"
-    count=${match_counts[$key]:-0}
-    active_count=${active_counts[$key]:-0}
-    evidence="${target_evidence[$pid]:-unknown}"
-    score=$(( count * 10 + active_count * 3 ))
-    [[ "$evidence" == *"hot-sample"* ]] && score=$(( score + 20 ))
-    [[ "$evidence" == *"macos-resource"* ]] && score=$(( score + 30 ))
-    candidates+=("${score}${tab}${count}${tab}${active_count}${tab}${pid}${tab}${evidence}${tab}${domain}")
-    if (( score > top_score )); then
-      top_score=$score
-      PID_DOMAIN_MATCH_FOUND=1
-      PID_DOMAIN_MATCH_PID="$pid"
-      PID_DOMAIN_MATCH_DOMAIN="$domain"
-      PID_DOMAIN_MATCH_EVIDENCE="$evidence"
-      PID_DOMAIN_MATCH_ACTIVE=$active_count
-    fi
-  done
-
-  if (( PID_DOMAIN_MATCH_FOUND == 1 )); then
-    if [[ "$PID_DOMAIN_MATCH_EVIDENCE" == *"macos-resource"* || "$PID_DOMAIN_MATCH_EVIDENCE" == *"hot-sample"* ]]; then
-      PID_DOMAIN_MATCH_STRENGTH="high"
-    else
-      PID_DOMAIN_MATCH_STRENGTH="medium-high"
-    fi
-  fi
-
-  {
-    print -r -- "MacLagMonitor WebKit PID to Safari domain correlation"
-    print -r -- "generated=$(timestamp)"
-    print -r -- "target_pid_count=${#target_evidence}"
-    print -r -- "direct_pid_domain_match_found=$PID_DOMAIN_MATCH_FOUND"
-    if (( PID_DOMAIN_MATCH_FOUND == 1 )); then
-      print -r -- "top_matched_pid=$PID_DOMAIN_MATCH_PID"
-      print -r -- "top_matched_domain=$PID_DOMAIN_MATCH_DOMAIN"
-      print -r -- "top_match_evidence=$PID_DOMAIN_MATCH_EVIDENCE"
-      print -r -- "top_match_active_capture_count=$PID_DOMAIN_MATCH_ACTIVE"
-      print -r -- "top_match_mapping_strength=$PID_DOMAIN_MATCH_STRENGTH"
-    fi
-    print -r -- ""
-    print -r -- "matches:"
-    if (( ${#candidates} == 0 )); then
-      print -r -- "none"
-    else
-      sorted_candidates=("${(@f)$(printf '%s\n' "${candidates[@]}" | sort -t $'\t' -k1,1nr -k2,2nr -k3,3nr | head -n 10)}")
-      for source_line in "${sorted_candidates[@]}"; do
-        IFS=$'\t' read -r score count active_count target_pid target_evidence_value domain <<< "$source_line"
-        print -r -- "pid=$target_pid domain=$domain evidence=$target_evidence_value capture_rows=$count active_capture_rows=$active_count"
-      done
-    fi
-    print -r -- ""
-    print -r -- "limits=PID가 같은 Safari 탭/도메인과의 직접 매핑은 강한 연관 증거지만 Site Isolation의 iframe·subframe·worker 때문에 해당 top-level 도메인이 CPU/메모리 원인임을 단독으로 증명하지 않음"
-  } >| "$output"
+  query_status=$?
+  (( query_status == 0 )) && [[ -s "$output" ]] && return
+  print -r -- "status=no-answer exit=$query_status (Safari paused, hung, or Automation permission missing)" >| "$output"
 }
 
 trim_file_to_bytes() {
@@ -1764,29 +1471,50 @@ maybe_rotate_storage() {
 
 # RSS omits compressed and swapped pages, so a runaway process can look tiny
 # exactly when it exhausts memory. Footprint counts them; read it once per detail.
-capture_memory_footprints() {
-  print -r -- $'footprint_mb\tcompressed_mb\tpid\tppid\texecutable'
+# top counts compressed and swapped pages and, unlike the user's own API, sees
+# every process. Its second sample holds real rates instead of lifetime averages.
+capture_process_table() {
+  print -r -- $'pid\tppid\tcpu_pct\tfootprint_mb\tcompressed_mb\tthreads\tmach_ports\tcpu_time\tidle_wakeups\tenergy_impact\tstate\texecutable'
   {
     "$PS_BIN" -axo pid=,comm= 2>/dev/null
     print -r -- "--- top ---"
-    "$TOP_BIN" -l 1 -o mem -n 40 -stats pid,ppid,mem,cmprs,command 2>/dev/null
+    "$TOP_BIN" -l 2 -s 2 -n 5000 -o mem -stats pid,ppid,cpu,mem,cmprs,th,ports,time,idlew,power,state,command 2>/dev/null
   } | awk '
+    function plain(value) {sub(/[+-]$/, "", value); return value}
     function mb(value,   unit) {
-      sub(/[+-]$/, "", value); unit=substr(value, length(value))
+      value=plain(value); unit=substr(value, length(value))
       return (value+0) * (unit=="T" ? 1048576 : unit=="G" ? 1024 : unit=="M" ? 1 : unit=="K" ? 1/1024 : 1/1048576)
     }
     $0 == "--- top ---" {in_top=1; next}
     !in_top {pid=$1; sub(/^[ \t]*[0-9]+[ \t]+/, ""); path[pid]=$0; next}
-    $1 == "PID" {rows=1; next}
-    rows && $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9.]+[BKMGT]?[+-]?$/ {
-      name=$5; for (i=6; i<=NF; i++) name=name " " $i
-      printf "%.1f\t%.1f\t%s\t%s\t%s\n", mb($3), mb($4), $1, $2, ($1 in path ? path[$1] : name)
+    $1 == "PID" {table++; next}
+    table == 2 && $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9.]+[BKMGT]?[+-]?$/ {
+      name=$12; for (i=13; i<=NF; i++) name=name " " $i
+      threads=plain($6); sub(/\/.*/, "", threads)
+      printf "%s\t%s\t%s\t%.1f\t%.1f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, mb($4), mb($5), threads, plain($7), $8, plain($9), $10, $11, ($1 in path ? path[$1] : name)
+    }'
+}
+
+capture_network_transfer() {
+  print -r -- $'process\tpid\treceived_bytes\tsent_bytes'
+  /usr/bin/nettop -P -d -x -L 2 -s 2 -J bytes_in,bytes_out 2>/dev/null | awk -F, '
+    /^time,|^,/ {table++; next}
+    table == 2 && $2+$3 > 0 {
+      name=$1; pid=$1; sub(/.*\./, "", pid); sub(/\.[0-9]+$/, "", name)
+      print name "\t" pid "\t" $2 "\t" $3
     }'
 }
 
 capture_detailed_state() {
   local incident_dir="$1" phase="$2" detail
+  local -a collectors
   detail="$incident_dir/${phase}-detail.txt"
+  # One shared two-second window makes CPU, disk and network rates comparable.
+  capture_process_table >| "$incident_dir/${phase}-processes.tsv" & collectors+=($!)
+  "$NATIVE_BIN" io 2 >| "$incident_dir/${phase}-disk.tsv" 2>/dev/null & collectors+=($!)
+  capture_network_transfer >| "$incident_dir/${phase}-network.tsv" & collectors+=($!)
+  capture_safari_tabs "$incident_dir/${phase}-safari-tabs.tsv"
+  wait "${collectors[@]}" 2>/dev/null || true
   {
     print -r -- "timestamp: $(timestamp)"
     print -r -- "phase: $phase"
@@ -1798,10 +1526,6 @@ capture_detailed_state() {
     vm_stat 2>&1
     print -r -- "--- swap ---"
     sysctl vm.swapusage 2>&1
-    print -r -- "--- top memory footprints ---"
-    capture_memory_footprints
-    print -r -- "--- top CPU processes ---"
-    "$PS_BIN" -axo pid,ppid,%cpu,%mem,rss,state,etime,comm 2>&1 | sort -k3 -nr | head -n 80
     print -r -- "--- power ---"
     pmset -g batt 2>&1
     pmset -g therm 2>&1
@@ -1819,37 +1543,19 @@ capture_detailed_state() {
     print -r -- "thermal_scope=pmset-reported-warnings; fan RPM and temperature are not measured"
   } >| "$detail"
 
-  if (( SAFARI_PID > 0 )) && \
-    (( $(integer_value "$SAFARI_GROUP_MB") >= INCIDENT_SAFARI_GROUP_MB_THRESHOLD || \
-       $(integer_value "$WEBKIT_MAX_MB") >= INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD || \
-       $(integer_value "$WEBKIT_HOT_CPU") >= WEBKIT_CPU_SAMPLE_THRESHOLD )); then
-    capture_safari_domains "$incident_dir/${phase}-safari-domains.txt"
-  else
-    print -r -- "not-captured-no-safari-webkit-symptom" >| "$incident_dir/${phase}-safari-domains.txt"
-  fi
 }
 
-capture_hot_webkit_sample() {
-  local incident_dir="$1" count="$2" output tabs
-  (( PROCESS_SAMPLE_SECONDS > 0 )) || return 1
-  (( WEBKIT_HOT_PID > 0 )) || return 1
-  (( $(integer_value "$WEBKIT_HOT_CPU") >= WEBKIT_CPU_SAMPLE_THRESHOLD )) || return 1
-  kill -0 "$WEBKIT_HOT_PID" 2>/dev/null || return 1
-
-  output="$incident_dir/hot-webkit-$(printf '%02d' "$count")-pid-${WEBKIT_HOT_PID}.sample.txt"
-  tabs="$incident_dir/hot-webkit-$(printf '%02d' "$count")-safari-domains.txt"
-  "$SAMPLE_BIN" "$WEBKIT_HOT_PID" "$PROCESS_SAMPLE_SECONDS" -file "$output" >/dev/null 2>&1 || true
+capture_process_sample() {
+  local incident_dir="$1" count="$2" pid="$3" cpu="$4" kind="$5" output
+  (( PROCESS_SAMPLE_SECONDS > 0 )) && kill -0 "$pid" 2>/dev/null || return 1
+  output="$incident_dir/${kind}-$(printf '%02d' "$count")-pid-${pid}.sample.txt"
+  "$SAMPLE_BIN" "$pid" "$PROCESS_SAMPLE_SECONDS" -file "$output" >/dev/null 2>&1 || true
   if [[ -f "$output" ]] && (( $(stat -f '%z' "$output" 2>/dev/null || print 0) > PROCESS_SAMPLE_MAX_KB * 1024 )); then
     trim_file_to_bytes "$output" $(( PROCESS_SAMPLE_MAX_KB * 1024 ))
   fi
-  capture_safari_domains "$tabs"
-  {
-    print -r -- "captured=$(timestamp)"
-    print -r -- "sample_number=$count"
-    print -r -- "webkit_pid=$WEBKIT_HOT_PID"
-    print -r -- "webkit_cpu_pct=$WEBKIT_HOT_CPU"
-    print -r -- "webkit_rss_mb=$WEBKIT_HOT_MB"
-  } >> "$incident_dir/webkit-hot-samples.txt"
+  # The front tab may have changed since the incident started.
+  [[ "$kind" == hot-webkit ]] && capture_safari_tabs "$incident_dir/${kind}-$(printf '%02d' "$count")-safari-tabs.tsv"
+  print -r -- "captured=$(timestamp) kind=$kind sample_number=$count pid=$pid cpu_pct=$cpu" >> "$incident_dir/process-samples.txt"
   return 0
 }
 
@@ -1991,7 +1697,7 @@ capture_recent_system_logs_if_relevant() {
   [[ -f "$incident_dir/network-path-probe.txt" ]] && trigger_reason+=",internet-down"
 
   case ",$trigger_reason," in
-    *",manual-test,"*|*",monitor-sample-stall,"*|*",memory-pressure,"*|*",os-memory-pressure-critical,"*|*",compressor-high,"*|*",crashreporter-high,"*|*",coresymbolication-high,"*|*",webkit-cpu-high,"*|*",mediaanalysisd-high,"*|*",mobileassetd-high,"*|*",replayd-high,"*|*",system-load-high,"*)
+    *",manual-test,"*|*",monitor-sample-stall,"*|*",memory-pressure,"*|*",os-memory-pressure-critical,"*|*",compressor-high,"*|*",sustained-cpu,"*|*",webkit-cpu-high,"*|*",mediaanalysisd-high,"*|*",mobileassetd-high,"*|*",replayd-high,"*|*",system-load-high,"*)
       capture_recent_system_logs "$incident_dir" "$incident_start_epoch" "$incident_end_epoch"
       ;;
     *",internet-down,"*)
@@ -2139,7 +1845,7 @@ capture_content_filter_context() {
     return
   fi
 
-  if (( CAPTURE_SAFARI_DOMAINS != 1 )); then
+  if [[ "$SAFARI_TAB_CAPTURE" == off ]]; then
     {
       print -r -- "captured=$(timestamp)"
       print -r -- "content_filter_running=$CONTENT_FILTER_RUNNING"
@@ -2165,9 +1871,9 @@ capture_content_filter_context() {
 
 generate_incident_diagnosis() {
   local incident_dir="$1" reason="$2" timeline output output_tmp metrics
-  local min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_report max_symbol max_content_filter max_webkit_count offline_seen
-  local max_webkit_hot hot_pid max_mediaanalysis max_mobileasset max_replay factor_count=0 primary="unresolved"
-  local webkit_factor=0 background_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
+  local min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_content_filter max_webkit_count offline_seen
+  local max_webkit_hot hot_pid hot_tab largest_tabs sustained factor_count=0 primary="unresolved"
+  local webkit_factor=0 safari_memory_factor=0 sustained_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
   local network_path_classification="not-captured" network_samples=0 resource_metrics_status="available"
   local process_peak peak_pid="unknown" peak_cpu="unknown" peak_rss="unknown" peak_at="unknown" peak_executable="unknown" cpu_factor=0
   local footprint_peak footprint_pid="unknown" footprint_mb="unknown" footprint_compressed="unknown" footprint_executable="unknown" footprint_factor=0 physical_mb
@@ -2178,7 +1884,7 @@ generate_incident_diagnosis() {
 NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     function value(name) {return col[name] ? $(col[name]) : ""}
     NF == columns && value("memory_pressure_free_pct") ~ /^[0-9]+(\.[0-9]+)?$/ {
-      numeric="memory_pressure_free_pct compressor_physical_mb swap_used_mb load_1m safari_and_all_webkit_group_mb all_webkit_webcontent_mb windowserver_cpu_pct all_webkit_webcontent_count reportcrash_cpu_pct coresymbolication_cpu_pct content_filter_cpu_pct webkit_hot_cpu_pct webkit_hot_pid mediaanalysisd_cpu_pct mobileassetd_cpu_pct replayd_cpu_pct"
+      numeric="memory_pressure_free_pct compressor_physical_mb swap_used_mb load_1m safari_and_all_webkit_group_mb all_webkit_webcontent_mb windowserver_cpu_pct all_webkit_webcontent_count content_filter_cpu_pct webkit_hot_cpu_pct webkit_hot_pid"
       n=split(numeric, names, " "); good=1
       for (j=1;j<=n;j++) if (value(names[j]) !~ /^[0-9]+(\.[0-9]+)?$/) good=0
       if (!good || value("process_snapshot_status") != "ok") next
@@ -2191,17 +1897,12 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
       if ((value("all_webkit_webcontent_mb")+0) > webkit) webkit=value("all_webkit_webcontent_mb")+0
       if ((value("windowserver_cpu_pct")+0) > ws) ws=value("windowserver_cpu_pct")+0
       if ((value("all_webkit_webcontent_count")+0) > wc) wc=value("all_webkit_webcontent_count")+0
-      if ((value("reportcrash_cpu_pct")+0) > report) report=value("reportcrash_cpu_pct")+0
-      if ((value("coresymbolication_cpu_pct")+0) > symbol) symbol=value("coresymbolication_cpu_pct")+0
       if ((value("content_filter_cpu_pct")+0) > content_filter) content_filter=value("content_filter_cpu_pct")+0
       if ((value("webkit_hot_cpu_pct")+0) > webkit_hot) {webkit_hot=value("webkit_hot_cpu_pct")+0; hot_pid=value("webkit_hot_pid")+0}
-      if ((value("mediaanalysisd_cpu_pct")+0) > mediaanalysis) mediaanalysis=value("mediaanalysisd_cpu_pct")+0
-      if ((value("mobileassetd_cpu_pct")+0) > mobileasset) mobileasset=value("mobileassetd_cpu_pct")+0
-      if ((value("replayd_cpu_pct")+0) > replay) replay=value("replayd_cpu_pct")+0
     }
-    END {if (valid == 0) {print "unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown"; exit} if (minfree == "") minfree="unknown"; printf "%s %.1f %.1f %.2f %.1f %.1f %.1f %.1f %.1f %.1f %.0f %.1f %d %.1f %.1f %.1f\n", minfree,comp,swap,load,safari,webkit,ws,report,symbol,content_filter,wc,webkit_hot,hot_pid,mediaanalysis,mobileasset,replay}
+    END {if (valid == 0) {print "unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown"; exit} if (minfree == "") minfree="unknown"; printf "%s %.1f %.1f %.2f %.1f %.1f %.1f %.1f %.0f %.1f %d\n", minfree,comp,swap,load,safari,webkit,ws,content_filter,wc,webkit_hot,hot_pid}
   ' "$timeline" 2>/dev/null)"
-  read -r min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_report max_symbol max_content_filter max_webkit_count max_webkit_hot hot_pid max_mediaanalysis max_mobileasset max_replay <<< "${metrics:-unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown}"
+  read -r min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_content_filter max_webkit_count max_webkit_hot hot_pid <<< "${metrics:-unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown unknown}"
   # Network observations remain useful when process sampling is unavailable.
   read -r network_samples offline_seen <<< "$(awk -F '\t' '
     NR==1 {columns=NF; for(i=1;i<=NF;i++) c[$i]=i; next}
@@ -2228,8 +1929,8 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
   if [[ -f "$incident_dir/process-context.tsv" ]]; then
     process_peak="$(awk -F '\t' '
       NR==1 {columns=NF; for(i=1;i<=NF;i++) c[$i]=i; next}
-      NF==columns && c["cpu_pct"] && c["pid"] && c["rss_kb"] && c["captured_at"] && c["executable"] {
-        cpu=$(c["cpu_pct"]); pid=$(c["pid"]); rss=$(c["rss_kb"])
+      NF==columns && c["cpu_pct"] && c["pid"] && c["memory_kb"] && c["captured_at"] && c["executable"] {
+        cpu=$(c["cpu_pct"]); pid=$(c["pid"]); rss=$(c["memory_kb"])
         if(cpu !~ /^[0-9]+(\.[0-9]+)?$/ || pid !~ /^[0-9]+$/ || rss !~ /^[0-9]+$/) next
         if(!found || cpu+0>peak) {found=1; peak=cpu+0; record=pid "\t" cpu "\t" rss "\t" $(c["captured_at"]) "\t" $(c["executable"])}
       }
@@ -2239,22 +1940,29 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
   fi
 
   footprint_peak="$(awk -F '\t' '
-    $1 == "footprint_mb" {rows=1; next}
-    /^--- / {rows=0}
-    rows && NF == 5 && $1+0 > peak {peak=$1+0; record=$3 "\t" $1 "\t" $2 "\t" $5}
+    FNR == 1 {next}
+    NF == 12 && $4+0 > peak {peak=$4+0; record=$1 "\t" $4 "\t" $5 "\t" $12}
     END {if (record != "") print record}
-  ' "$incident_dir"/*-detail.txt(N) /dev/null 2>/dev/null)"
+  ' "$incident_dir"/*-processes.tsv(N) /dev/null 2>/dev/null)"
   [[ -n "$footprint_peak" ]] && IFS=$'\t' read -r footprint_pid footprint_mb footprint_compressed footprint_executable <<< "$footprint_peak"
 
-  if (( $(integer_value "$max_webkit_hot") >= WEBKIT_CPU_SAMPLE_THRESHOLD || $(integer_value "$max_safari") >= SAFARI_GROUP_MB_THRESHOLD )); then
+  sustained="$(awk -F= '$1 == "trigger_sustained_cpu" {print substr($0, index($0, "=")+1); exit}' "$incident_dir/metadata.txt" 2>/dev/null)"
+  hot_tab="$(awk -F '\t' -v pid="$hot_pid" 'pid+0 > 0 && $4 == pid {print $5; exit}' "$incident_dir"/*-safari-tabs.tsv(N) /dev/null 2>/dev/null)"
+  largest_tabs="$(awk -F '\t' '
+    FNR == 1 {tabs=($4 == "webprocess_pid"); next}
+    tabs {if ($4 != "-" && !seen[$4, $5]++) site[$4]=site[$4] (site[$4] ? "+" : "") $5; next}
+    NF == 12 && ($1 in site) && $4+0 > size[$1] {size[$1]=$4+0}
+    END {for (pid in size) printf "%.0fMB pid %s %s\n", size[pid], pid, site[pid]}
+  ' "$incident_dir"/*-safari-tabs.tsv(N) "$incident_dir"/*-processes.tsv(N) /dev/null 2>/dev/null | sort -nr | head -n 5 | paste -sd ';' - | sed 's/;/; /g')"
+  if (( $(integer_value "$max_safari") >= INCIDENT_SAFARI_GROUP_MB_THRESHOLD )); then
+    safari_memory_factor=1
+    (( factor_count++ ))
+    primary="safari-memory-growth"
+  fi
+  if (( $(integer_value "$max_webkit_hot") >= WEBKIT_CPU_SAMPLE_THRESHOLD )); then
     webkit_factor=1
     (( factor_count++ ))
     primary="safari-webkit-hot-content"
-  fi
-  if (( $(integer_value "$max_mediaanalysis") >= MEDIAANALYSISD_CPU_THRESHOLD || $(integer_value "$max_mobileasset") >= MOBILEASSETD_CPU_THRESHOLD || $(integer_value "$max_replay") >= REPLAYD_CPU_THRESHOLD )); then
-    background_factor=1
-    (( factor_count++ ))
-    [[ "$primary" == "unresolved" ]] && primary="macos-background-service-storm"
   fi
   if { is_number "$min_free" && (( $(integer_value "$min_free") <= MEMORY_FREE_PERCENT_THRESHOLD )); } || (( $(integer_value "$max_compressor") >= COMPRESSOR_MB_THRESHOLD )); then
     memory_factor=1
@@ -2281,6 +1989,11 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     (( factor_count++ ))
     primary="observed-cpu-heavy-process"
   fi
+  if [[ -n "$sustained" && "$sustained" != pid:0,* ]]; then
+    sustained_factor=1
+    (( factor_count++ ))
+    primary="sustained-cpu-process"
+  fi
   # Paging makes unrelated processes look busy, so one process holding half of
   # the physical memory outranks CPU evidence while memory is under pressure.
   physical_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || print 0) / 1048576 ))
@@ -2293,6 +2006,8 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     classification="network-failure-with-unproven-cause"
   elif (( footprint_factor == 1 )); then
     classification="observed-memory-heavy-process"
+  elif (( sustained_factor == 1 )); then
+    classification="sustained-cpu-process"
   elif (( cpu_factor == 1 )); then
     classification="observed-cpu-heavy-process"
   elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
@@ -2314,17 +2029,17 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "primary_suspect=$primary"
     if (( network_factor == 1 )); then
       print -r -- "confidence=low"
-    elif (( footprint_factor == 1 || (MACOS_WEBKIT_RESOURCE_FOUND == 1 && cpu_factor == 0) )); then
+    elif (( footprint_factor == 1 || sustained_factor == 1 || (MACOS_WEBKIT_RESOURCE_FOUND == 1 && cpu_factor == 0) )); then
       print -r -- "confidence=high"
     elif (( MACOS_RESOURCE_FOUND == 1 )); then
       print -r -- "confidence=medium-high"
     else
       print -r -- "confidence=$([[ "$primary" == "unresolved" ]] && print low || print medium)"
     fi
-    print -r -- "contributors=general_cpu:${cpu_factor},safari_webkit:${webkit_factor},macos_background:${background_factor},memory:${memory_factor},windowserver:${display_factor},system_load:${load_factor},network:${network_factor}"
+    print -r -- "contributors=general_cpu:${cpu_factor},sustained_cpu:${sustained_factor},safari_webkit_cpu:${webkit_factor},safari_memory:${safari_memory_factor},memory:${memory_factor},windowserver:${display_factor},system_load:${load_factor},network:${network_factor}"
     print -r -- "observed_process_peak_pid=$peak_pid"
     print -r -- "observed_process_peak_cpu_pct=$peak_cpu"
-    print -r -- "observed_process_peak_rss_kb=$peak_rss"
+    print -r -- "observed_process_peak_memory_kb=$peak_rss"
     print -r -- "observed_process_peak_at=$peak_at"
     print -r -- "observed_process_peak_executable=$peak_executable"
     print -r -- "observed_footprint_peak_pid=$footprint_pid"
@@ -2339,22 +2054,9 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "resource_metrics_status=$resource_metrics_status"
     print -r -- "network_valid_sample_count=$network_samples"
     print -r -- "network_path_classification=$network_path_classification"
-    print -r -- "direct_pid_domain_match_found=$PID_DOMAIN_MATCH_FOUND"
-    if (( PID_DOMAIN_MATCH_FOUND == 1 )); then
-      print -r -- "direct_pid_domain_pid=$PID_DOMAIN_MATCH_PID"
-      print -r -- "direct_pid_domain=$PID_DOMAIN_MATCH_DOMAIN"
-      print -r -- "direct_pid_domain_evidence=$PID_DOMAIN_MATCH_EVIDENCE"
-      print -r -- "direct_pid_domain_active_capture_count=$PID_DOMAIN_MATCH_ACTIVE"
-      print -r -- "direct_pid_domain_mapping_strength=$PID_DOMAIN_MATCH_STRENGTH"
-    fi
-    print -r -- "cross_incident_domain_candidate_found=$DOMAIN_CORRELATION_FOUND"
-    if (( DOMAIN_CORRELATION_FOUND == 1 )); then
-      print -r -- "cross_incident_domain_candidate=$DOMAIN_CORRELATION_TOP_DOMAIN"
-      print -r -- "cross_incident_domain_occurrence=${DOMAIN_CORRELATION_TOP_COUNT}/${DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS}"
-      print -r -- "cross_incident_domain_hot_capture_count=$DOMAIN_CORRELATION_TOP_HOT_COUNT"
-      print -r -- "cross_incident_domain_active_tab_count=$DOMAIN_CORRELATION_TOP_ACTIVE_COUNT"
-      print -r -- "cross_incident_domain_association_strength=$DOMAIN_CORRELATION_STRENGTH"
-    fi
+    print -r -- "sustained_cpu=${sustained:-none}"
+    print -r -- "hot_webkit_tab_domain=${hot_tab:-unknown}"
+    print -r -- "largest_safari_tabs=${largest_tabs:-unknown}"
     print -r -- "macos_cpu_resource_report_found=$MACOS_RESOURCE_FOUND"
     print -r -- "macos_webkit_cpu_resource_report_found=$MACOS_WEBKIT_RESOURCE_FOUND"
     if (( MACOS_RESOURCE_FOUND == 1 )); then
@@ -2369,23 +2071,19 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
       print -r -- "recommended_action=network-path-probe.txt의 DNS·TCP·기본 경로·VPN 증거를 비교. 동시 CPU 활동은 별도 관측이며 인터넷 장애 원인으로 확정하지 않음"
     elif (( footprint_factor == 1 )); then
       print -r -- "recommended_action=PID $footprint_pid ($footprint_executable)의 메모리 사용량이 물리 메모리의 절반 이상임. 필요한 작업인지 확인하고, 아니면 종료한 뒤 스왑과 부하 변화를 비교"
+    elif (( sustained_factor == 1 )); then
+      print -r -- "recommended_action=$sustained 이(가) CPU 코어를 오래 점유함. 필요한 작업인지 확인하고, 아니면 종료하거나 앱을 업데이트. sustained-cpu 표본에서 멈춘 위치를 확인"
     elif (( cpu_factor == 1 )); then
       print -r -- "recommended_action=process-context.tsv의 peak 시점 PID·실행 파일과 같은 표본의 부모 관계를 확인. 해당 작업 종료 전후 부하를 비교; 팬 회전수·온도·인터넷 장애의 직접 원인은 별도 증거 필요"
-    elif (( PID_DOMAIN_MATCH_FOUND == 1 && MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
-      print -r -- "recommended_action=macOS WebKit resource PID $PID_DOMAIN_MATCH_PID가 사고 시 Safari 도메인 '$PID_DOMAIN_MATCH_DOMAIN'과 직접 매핑됨. 이 도메인 탭부터 격리해 재현 여부를 확인하되 iframe·worker Site Isolation 가능성 때문에 단독 인과 증거로 보지는 말 것"
-    elif (( PID_DOMAIN_MATCH_FOUND == 1 )); then
-      print -r -- "recommended_action=사고 시 WebKit PID $PID_DOMAIN_MATCH_PID가 Safari 도메인 '$PID_DOMAIN_MATCH_DOMAIN'과 직접 매핑됨. 해당 탭을 우선 격리해 재현 여부를 비교하되 top-level 도메인과 실제 하위 WebProcess 원인이 다를 수 있음"
-    elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 && DOMAIN_CORRELATION_FOUND == 1 )); then
-      print -r -- "recommended_action=macOS 자체가 WebKit CPU 과다를 기록했고 최근 WebKit 관련 사고에서 '$DOMAIN_CORRELATION_TOP_DOMAIN'이 ${DOMAIN_CORRELATION_TOP_COUNT}/${DOMAIN_CORRELATION_INCIDENTS_WITH_DOMAINS}회 반복됨. 이 도메인 탭부터 격리해 재현 여부를 확인하고, 재발하면 확장·콘텐츠 필터를 하나씩 꺼 비교"
     elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
       print -r -- "recommended_action=macOS 자체가 WebKit CPU 과다를 기록함. Safari를 완전 종료 후 재시작하고, 재발 시 사고 시점 도메인 후보에서 탭을 하나씩 격리한 뒤 확장·콘텐츠 필터를 하나씩 꺼 비교"
     elif (( SAFARI_FAULT_FOUND == 1 )); then
       print -r -- "safari_fault_evidence=present"
       print -r -- "recommended_action=Safari를 Command-Q로 재시작하고 hot-webkit 표본 시점의 도메인 후보를 비교; 재발 시 콘텐츠 필터 켬/끔 시험"
     elif (( webkit_factor == 1 )); then
-      print -r -- "recommended_action=hot-webkit 표본과 같은 번호의 Safari 도메인 후보를 확인하고, Safari 재시작 전후 및 탭 격리 비교"
-    elif (( background_factor == 1 )); then
-      print -r -- "recommended_action=mediaanalysisd·mobileassetd·replayd 중 임계값을 넘은 프로세스와 recent-system-events.log의 작업 종류를 확인"
+      print -r -- "recommended_action=hot-webkit 표본과 같은 번호의 safari-tabs.tsv에서 앞에 보이던 탭을 확인하고, Safari 재시작 전후 및 탭 격리 비교"
+    elif (( safari_memory_factor == 1 )); then
+      print -r -- "recommended_action=Safari와 웹 콘텐츠의 실제 메모리가 ${max_safari}MB임. Safari를 Command-Q로 완전히 종료한 뒤 다시 열고, processes.tsv와 safari-tabs.tsv로 큰 탭을 비교"
     elif (( network_factor == 1 )); then
       print -r -- "recommended_action=network-path-probe.txt와 network-events.tsv를 함께 보고 공유기/WAN/DNS/호스트 포화 중 어느 구간이 실패했는지 확인"
     elif (( display_factor == 1 )); then
@@ -2404,14 +2102,9 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "observed_max_webkit_total_mb=$max_webkit"
     print -r -- "observed_max_webkit_process_count=$max_webkit_count"
     print -r -- "observed_max_windowserver_cpu_pct=$max_ws"
-    print -r -- "observed_max_reportcrash_cpu_pct=$max_report"
-    print -r -- "observed_max_coresymbolication_cpu_pct=$max_symbol"
     print -r -- "observed_max_content_filter_cpu_pct=$max_content_filter"
     print -r -- "observed_max_webkit_hot_cpu_pct=$max_webkit_hot"
     print -r -- "observed_webkit_hot_pid=$hot_pid"
-    print -r -- "observed_max_mediaanalysisd_cpu_pct=$max_mediaanalysis"
-    print -r -- "observed_max_mobileassetd_cpu_pct=$max_mobileasset"
-    print -r -- "observed_max_replayd_cpu_pct=$max_replay"
     print -r -- "content_filter_running_at_end=${CONTENT_FILTER_RUNNING:-0}"
     print -r -- "safari_fault_report_found=$SAFARI_FAULT_FOUND"
     print -r -- ""
@@ -2596,7 +2289,8 @@ run_incident_capture() {
     print -r -- "reason=$reason"
     print -r -- "incident_interval_seconds=$INCIDENT_INTERVAL_SECONDS"
     print -r -- "incident_duration_seconds=$INCIDENT_DURATION_SECONDS"
-    print -r -- "privacy_safari_domains=$CAPTURE_SAFARI_DOMAINS"
+    print -r -- "safari_tab_capture=$SAFARI_TAB_CAPTURE"
+    print -r -- "trigger_sustained_cpu=pid:${SUSTAINED_PID},cpu_pct:${SUSTAINED_CPU},minutes:${SUSTAINED_MINUTES},executable:${SUSTAINED_EXECUTABLE:-none}"
     print -r -- "trigger_webkit_max_pid=${WEBKIT_MAX_PID:-0}"
     print -r -- "trigger_webkit_hot_pid=${WEBKIT_HOT_PID:-0}"
     print -r -- "external_internet_checks=$INTERNET_CHECK_ENABLED"
@@ -2612,6 +2306,9 @@ run_incident_capture() {
   NETWORK_PATH_EXTERNAL_STATUS="unknown"
   capture_incident_network_changes "$CURRENT_INCIDENT_DIR"
   capture_detailed_state "$CURRENT_INCIDENT_DIR" "start"
+  if (( SUSTAINED_PID > 0 )); then
+    capture_process_sample "$CURRENT_INCIDENT_DIR" 1 "$SUSTAINED_PID" "$SUSTAINED_CPU" sustained-cpu || true
+  fi
 
   while (( $(epoch_now) < end )) && (( STOP_REQUESTED == 0 )); do
     sample_started="$(epoch_now)"
@@ -2622,18 +2319,19 @@ run_incident_capture() {
       (( now - webkit_last_sample_epoch >= PROCESS_SAMPLE_COOLDOWN_SECONDS )) && \
       (( $(integer_value "$WEBKIT_HOT_CPU") >= WEBKIT_CPU_SAMPLE_THRESHOLD )); then
       (( webkit_sample_count++ ))
-      if capture_hot_webkit_sample "$CURRENT_INCIDENT_DIR" "$webkit_sample_count"; then
+      if capture_process_sample "$CURRENT_INCIDENT_DIR" "$webkit_sample_count" "$WEBKIT_HOT_PID" "$WEBKIT_HOT_CPU" hot-webkit; then
         webkit_last_sample_epoch="$(epoch_now)"
       else
         (( webkit_sample_count-- ))
       fi
     fi
+    mark_episode_flags "$TRIGGER_FLAGS"
     # End a resolved capture early; explicit manual-test keeps its requested duration.
     if [[ "$reason" != *manual-test* && -z "${TRIGGER_FLAGS:-}" && "${PROCESS_SNAPSHOT_STATUS:-}" == ok && ! -f "$STATE_DIR/network-pending-incident" ]] && is_number "${MEMORY_FREE_PERCENT:-unknown}" && is_number "${COMPRESSOR_MB:-unknown}"; then
       (( recovered++ ))
       if (( recovered >= PERFORMANCE_EPISODE_RECOVERY_SAMPLES )); then
         print -r -- "capture_end_reason=recovered" >> "$CURRENT_INCIDENT_DIR/metadata.txt"
-        rm -f -- "$STATE_DIR"/episode-{performance,crash}.{active,recovery} "$STATE_DIR/episode-memory.active"
+        rm -f -- "$EPISODE_FILE" "$STATE_DIR/episode-memory.active"
         break
       fi
     else
@@ -2648,8 +2346,6 @@ run_incident_capture() {
   capture_safari_fault_reports "$CURRENT_INCIDENT_DIR"
   capture_macos_resource_reports "$CURRENT_INCIDENT_DIR" "$start" "$(epoch_now)"
   capture_content_filter_context "$CURRENT_INCIDENT_DIR"
-  generate_webkit_pid_domain_correlation "$CURRENT_INCIDENT_DIR"
-  generate_cross_incident_domain_correlation "$CURRENT_INCIDENT_DIR" "$reason"
   finalize_incident "$CURRENT_INCIDENT_DIR" "$reason" || true
   log_message "incident-end id=$incident_id"
   CURRENT_INCIDENT_DIR=""
@@ -2657,101 +2353,66 @@ run_incident_capture() {
   maybe_rotate_storage 1
 }
 
-update_episode_state() {
-  local group="$1" anomaly_present="$2"
-  local active_file="$STATE_DIR/episode-${group}.active"
-  local recovery_file="$STATE_DIR/episode-${group}.recovery" count=0
-  if [[ -f "$active_file" ]]; then
-    if (( anomaly_present == 1 )); then
-      [[ ! -f "$recovery_file" || "$(<"$recovery_file")" == 0 ]] || print -r -- "0" >| "$recovery_file"
-      print -r -- "1"
-    else
-      [[ -f "$recovery_file" ]] && count="$(<"$recovery_file")"
-      [[ "$count" == <-> ]] || count=0
-      (( count++ ))
-      if (( count >= PERFORMANCE_EPISODE_RECOVERY_SAMPLES )); then
-        rm -f -- "$active_file" "$recovery_file"
-        log_message "episode-rearmed group=$group"
-        print -r -- "0"
-      else
-        print -r -- "$count" >| "$recovery_file"
-        print -r -- "1"
-      fi
-    fi
-  else
-    print -r -- "0"
-  fi
-}
-
-mark_episode_active() {
-  local group="$1"
-  print -r -- "$(timestamp)" >| "$STATE_DIR/episode-${group}.active"
-  print -r -- "0" >| "$STATE_DIR/episode-${group}.recovery"
+# A condition is captured once, then stays quiet until it has been absent for
+# several samples. Separate conditions never hide each other.
+mark_episode_flags() {
+  local flag changed=0
+  typeset -A episodes
+  [[ -s "$EPISODE_FILE" ]] && episodes=("${(@ps:\t:)${(f)"$(<"$EPISODE_FILE")"}}")
+  for flag in "${(@s:,:)1}"; do
+    case "$flag" in
+      ""|manual-test|internet-down|monitor-sample-stall|sustained-cpu|os-memory-pressure-critical) ;;
+      *) [[ "${episodes[$flag]:-}" == 0 ]] || { episodes[$flag]=0; changed=1; } ;;
+    esac
+  done
+  (( changed == 0 )) || for flag in "${(@k)episodes}"; do print -r -- "$flag"$'\t'"${episodes[$flag]}"; done >| "$EPISODE_FILE"
 }
 
 handle_trigger_state() {
-  local flags="$1" count=0 previous_count=0 performance_present=0 crash_present=0 memory_event=0
-  local performance_active crash_active flag candidate_flags
-  local -a raw_flags candidates
+  local flags="$1" count=0 previous_count immediate=0 flag before
+  local -a candidates
+  typeset -A present episodes
+  for flag in "${(@s:,:)flags}"; do [[ -z "$flag" ]] || present[$flag]=1; done
+
+  if [[ -s "$EPISODE_FILE" ]]; then
+    before="$(<"$EPISODE_FILE")"
+    episodes=("${(@ps:\t:)${(f)before}}")
+    for flag in "${(@k)episodes}"; do
+      if [[ -n "${present[$flag]:-}" ]]; then
+        episodes[$flag]=0
+      elif (( ${episodes[$flag]} + 1 >= PERFORMANCE_EPISODE_RECOVERY_SAMPLES )); then
+        unset "episodes[$flag]"
+        log_message "episode-rearmed condition=$flag"
+      else
+        episodes[$flag]=$(( ${episodes[$flag]} + 1 ))
+      fi
+    done
+    for flag in "${(@k)episodes}"; do print -r -- "$flag"$'\t'"${episodes[$flag]}"; done >| "$EPISODE_FILE"
+  fi
+
+  for flag in "${(@k)present}"; do
+    case "$flag" in
+      manual-test|internet-down|monitor-sample-stall|sustained-cpu) candidates+=("$flag"); immediate=1 ;;
+      os-memory-pressure-critical)
+        [[ -f "$STATE_DIR/episode-memory.active" ]] || { candidates+=("$flag"); immediate=1; }
+        ;;
+      *) [[ -n "${episodes[$flag]:-}" ]] || candidates+=("$flag") ;;
+    esac
+  done
+
   [[ -f "$STATE_DIR/trigger.count" ]] && count="$(<"$STATE_DIR/trigger.count")"
   [[ "$count" == <-> ]] || count=0
   previous_count=$count
-
-  raw_flags=("${(@s:,:)flags}")
-  for flag in "${raw_flags[@]}"; do
-    case "$flag" in
-      os-memory-pressure-critical)
-        memory_event=1
-        ;;
-      memory-pressure|compressor-high|safari-high|webkit-process-high|webkit-cpu-high|windowserver-high|mediaanalysisd-high|mobileassetd-high|replayd-high|system-load-high|monitor-sample-stall)
-        performance_present=1
-        ;;
-      crashreporter-high|coresymbolication-high)
-        crash_present=1
-        ;;
-    esac
-  done
-
-  performance_active="$(update_episode_state performance "$performance_present")"
-  crash_active="$(update_episode_state crash "$crash_present")"
-
-  for flag in "${raw_flags[@]}"; do
-    case "$flag" in
-      manual-test|internet-down|monitor-sample-stall)
-        candidates+=("$flag")
-        ;;
-      crashreporter-high|coresymbolication-high)
-        (( crash_active == 0 )) && candidates+=("$flag")
-        ;;
-      os-memory-pressure-critical)
-        [[ ! -f "$STATE_DIR/episode-memory.active" ]] && candidates+=("$flag")
-        ;;
-      memory-pressure|compressor-high|safari-high|webkit-process-high|webkit-cpu-high|windowserver-high|mediaanalysisd-high|mobileassetd-high|replayd-high|system-load-high)
-        (( performance_active == 0 )) && candidates+=("$flag")
-        ;;
-    esac
-  done
-  candidate_flags="${(j:,:)candidates}"
-
-  if [[ -n "$candidate_flags" ]]; then
-    if [[ "$candidate_flags" == *"os-memory-pressure-critical"* || "$candidate_flags" == *"manual-test"* || "$candidate_flags" == *"internet-down"* || "$candidate_flags" == *"monitor-sample-stall"* || \
-      "$candidate_flags" == *"crashreporter-high"* || "$candidate_flags" == *"coresymbolication-high"* ]]; then
-      count="$CONSECUTIVE_TRIGGER_SAMPLES"
-    else
-      (( count++ ))
-    fi
-  else
-    count=0
+  if (( ${#candidates} == 0 )); then count=0
+  elif (( immediate == 1 )); then count="$CONSECUTIVE_TRIGGER_SAMPLES"
+  else (( count++ )) || true
   fi
   (( count == previous_count )) || print -r -- "$count" >| "$STATE_DIR/trigger.count"
 
   if (( count >= CONSECUTIVE_TRIGGER_SAMPLES )); then
-    if (( memory_event == 1 )); then
-      print -r -- "$(timestamp)" >| "$STATE_DIR/episode-memory.active"
-    fi
-    (( (performance_present == 1 || memory_event == 1) && performance_active == 0 )) && mark_episode_active performance
-    (( crash_present == 1 && crash_active == 0 )) && mark_episode_active crash
-    run_incident_capture "$candidate_flags"
+    [[ -z "${present[os-memory-pressure-critical]:-}" ]] || print -r -- "$(timestamp)" >| "$STATE_DIR/episode-memory.active"
+    mark_episode_flags "$flags"
+    run_incident_capture "${(j:,:)${(@o)candidates}}"
   fi
 }
 
@@ -2759,6 +2420,7 @@ run_once() {
   local scratch
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/maclagmonitor-snapshot.XXXXXX")" || return 1
   local STATE_DIR="$scratch/state" DATA_DIR="$scratch"
+  local EPISODE_FILE="$STATE_DIR/episodes.tsv"
   local SUMMARY_FILE="$scratch/timeline.tsv" PROCESS_CONTEXT_FILE="$scratch/process-context.tsv"
   local SAFARI_LIFECYCLE_FILE="$scratch/safari-lifecycle.tsv" SAFARI_LIFECYCLE_STATE="$STATE_DIR/safari-lifecycle.state"
   local INTERNET_PROBE_CACHE_FILE="$STATE_DIR/internet-probe.tsv" NETWORK_EVENTS_FILE="$scratch/network-events.tsv"

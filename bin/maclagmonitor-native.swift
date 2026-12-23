@@ -731,10 +731,48 @@ func status(_ root:URL,_ args:[String])throws {
                     "settings":settings,"latest_detection":last as Any? ?? null,"incident_count":files(data.appendingPathComponent("incidents")).count]
     try writeJSON(result,pretty:!args.contains("--json"))
 }
+// Live process counters. macOS answers only for the user's own processes, so
+// callers combine these with ps and top.
+func processUsage()->[Int32:rusage_info_v4] {
+    var pids=[Int32](repeating:0,count:Int(proc_listallpids(nil,0))+64)
+    let count=Int(proc_listallpids(&pids,Int32(pids.count*MemoryLayout<Int32>.size)))
+    var result:[Int32:rusage_info_v4]=[:]
+    for pid in pids.prefix(max(0,count)) where pid>0 {
+        var info=rusage_info_v4()
+        let ok=withUnsafeMutablePointer(to:&info){$0.withMemoryRebound(to:rusage_info_t?.self,capacity:1){proc_pid_rusage(pid,RUSAGE_INFO_V4,$0)}}
+        if ok==0 {result[pid]=info}
+    }
+    return result
+}
+func executable(_ pid:Int32)->String {
+    var buffer=[CChar](repeating:0,count:4096)
+    return proc_pidpath(pid,&buffer,UInt32(buffer.count))>0 ? String(cString:buffer) : "-"
+}
+func printFootprints() {
+    print(processUsage().map{"\($0.key) \($0.value.ri_phys_footprint/1024)"}.joined(separator:"\n"))
+}
+func printDisk(_ seconds:Double) {
+    let first=processUsage();Thread.sleep(forTimeInterval:seconds);let second=processUsage()
+    // The app a helper works for, such as Safari for a web content process.
+    typealias Responsible=@convention(c) (Int32)->Int32
+    let responsible=dlsym(UnsafeMutableRawPointer(bitPattern:-2),"responsibility_get_pid_responsible_for_pid").map{unsafeBitCast($0,to:Responsible.self)}
+    func mb(_ n:UInt64)->String {String(format:"%.2f",Double(n)/1048576)}
+    print("pid\tresponsible_pid\tread_mb\twritten_mb\tlifetime_read_mb\tlifetime_written_mb\texecutable")
+    for (pid,now) in second.sorted(by:{$0.key<$1.key}) {
+        let old=first[pid]?.ri_proc_start_abstime==now.ri_proc_start_abstime ? first[pid]:nil
+        let read=now.ri_diskio_bytesread-(old?.ri_diskio_bytesread ?? now.ri_diskio_bytesread),written=now.ri_diskio_byteswritten-(old?.ri_diskio_byteswritten ?? now.ri_diskio_byteswritten)
+        print([String(pid),responsible.map{String($0(pid))} ?? "-",mb(read),mb(written),mb(now.ri_diskio_bytesread),mb(now.ri_diskio_byteswritten),executable(pid)].joined(separator:"\t"))
+    }
+}
 let a=Array(CommandLine.arguments.dropFirst())
 do {
     guard let command=a.first else{throw QueryError("missing native command")}
     if command=="display" {print(displayState());exit(0)}
+    if command=="footprints" {printFootprints();exit(0)}
+    if command=="io" {
+        guard a.count==2,let n=Double(a[1]),n>0,n<=60 else{throw QueryError("io requires 1-60 seconds")}
+        printDisk(n);exit(0)
+    }
     if command=="wait" {
         guard a.count==3,let n=Double(a[1]),n.isFinite,n>=0 else{throw QueryError("wait requires seconds and memory flag")}
         waitForEvent(n,memory:Int(a[2]) ?? 0)

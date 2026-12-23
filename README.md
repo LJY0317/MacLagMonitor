@@ -85,7 +85,17 @@ maclagmonitor logs           # 기존 로컬 데이터 폴더 열기
 ```
 
 ## 개인정보와 네트워크
-진단 데이터는 로컬에 저장하며 별도 텔레메트리 서버가 없다. `CAPTURE_SAFARI_DOMAINS=1`이면 사고 순간에만 Safari 탭 hostname을 읽을 수 있으며 전체 URL·제목·검색어·본문·쿠키·비밀번호는 저장하지 않는다.
+진단 데이터는 이 Mac의 설치 위치에만, 본인만 읽을 수 있는 권한으로 저장하며 외부로 보내지 않는다. 저장소의 `.gitignore`는 허용한 파일 외에는 모두 제외한다.
+
+Safari 탭은 사고나 수동 진단 때만 읽으며 범위는 `SAFARI_TAB_CAPTURE`로 정한다.
+
+| 값 | 저장하는 내용 |
+|---|---|
+| `off` | 없음 |
+| `domain` (기본) | 사이트 이름 |
+| `full` | 전체 주소와 제목. 토큰·비밀번호·인증 코드처럼 보이는 값은 가린다 |
+
+`full`은 방문 내용이 남으므로 `data/incidents/`를 다른 사람과 공유하지 않는다. 자동으로 가리지 못한 개인정보가 있을 수 있다. 페이지 본문·쿠키는 저장하지 않는다.
 
 인터넷 도달성 확인을 끄려면 `config.conf`에 `INTERNET_CHECK_ENABLED=0`을 설정한다. 기본 HTTPS 확인 간격은 `INTERNET_PROBE_INTERVAL_SECONDS=300`이며, 짧은 장애를 더 빨리 포착하는 대신 background network wakeup을 늘릴 필요가 있을 때만 줄이는 것을 권장한다.
 
@@ -105,7 +115,7 @@ defaults delete com.apple.Safari IncludeInternalDebugMenu
 
 ## 사고 기록과 한계
 
-사고 자료는 설치 위치의 `data/incidents/`에 저장된다. `timeline.tsv`와 `diagnosis.txt`가 요약이며, 프로세스·Safari lifecycle, macOS resource report, 제한된 WebKit sample이 추가될 수 있다. CPU 부하와 네트워크 실패는 별개 증거로 다루며 동시 발생만으로 인과를 판단하지 않는다. 프로세스 측정 실패도 네트워크 감지·진단을 막지 않는다.
+사고 자료는 설치 위치의 `data/incidents/`에 저장된다. `timeline.tsv`와 `diagnosis.txt`가 요약이며, 프로세스·Safari lifecycle, macOS resource report, 제한된 프로세스 sample이 추가될 수 있다. `*-processes.tsv`는 모든 프로세스의 CPU·실제 메모리·스레드·포트·에너지, `*-disk.tsv`와 `*-network.tsv`는 같은 2초의 디스크·네트워크 사용량, `*-safari-tabs.tsv`는 탭 목록이다. 디스크는 본인 계정의 프로세스만 읽을 수 있다. 같은 문제는 사라졌다가 다시 생길 때까지 한 번만 기록한다. CPU 부하와 네트워크 실패는 별개 증거로 다루며 동시 발생만으로 인과를 판단하지 않는다. 프로세스 측정 실패도 네트워크 감지·진단을 막지 않는다.
 
 프로세스 부모 관계는 같은 표본 안에서만 해석한다. Safari 종료 관측은 정상 종료·강제 종료·크래시를 구분하지 않는다. `memory_pressure`의 free percentage는 Activity Monitor의 메모리 압력 그래프가 아니다. `pmset` 전원 경고를 기록하지만 팬 RPM·온도는 직접 측정하지 않는다.
 
