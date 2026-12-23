@@ -26,6 +26,7 @@ SERVICE_LOG="${LOG_DIR}/service.log"
 PID_FILE="${STATE_DIR}/monitor.pid"
 CURL_BIN="${MLM_CURL_BIN:-/usr/bin/curl}"
 PS_BIN="${MLM_PS_BIN:-/bin/ps}"
+TOP_BIN="${MLM_TOP_BIN:-/usr/bin/top}"
 SAMPLE_BIN="${MLM_SAMPLE_BIN:-/usr/bin/sample}"
 LOG_BIN="${MLM_LOG_BIN:-/usr/bin/log}"
 DIAGNOSTIC_REPORTS_DIR="${MLM_DIAGNOSTIC_REPORTS_DIR:-$HOME/Library/Logs/DiagnosticReports}"
@@ -1761,6 +1762,28 @@ maybe_rotate_storage() {
   print -r -- "$now" >| "$STATE_DIR/storage-maintenance.last"
 }
 
+# RSS omits compressed and swapped pages, so a runaway process can look tiny
+# exactly when it exhausts memory. Footprint counts them; read it once per detail.
+capture_memory_footprints() {
+  print -r -- $'footprint_mb\tcompressed_mb\tpid\tppid\texecutable'
+  {
+    "$PS_BIN" -axo pid=,comm= 2>/dev/null
+    print -r -- "--- top ---"
+    "$TOP_BIN" -l 1 -o mem -n 40 -stats pid,ppid,mem,cmprs,command 2>/dev/null
+  } | awk '
+    function mb(value,   unit) {
+      sub(/[+-]$/, "", value); unit=substr(value, length(value))
+      return (value+0) * (unit=="T" ? 1048576 : unit=="G" ? 1024 : unit=="M" ? 1 : unit=="K" ? 1/1024 : 1/1048576)
+    }
+    $0 == "--- top ---" {in_top=1; next}
+    !in_top {pid=$1; sub(/^[ \t]*[0-9]+[ \t]+/, ""); path[pid]=$0; next}
+    $1 == "PID" {rows=1; next}
+    rows && $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9.]+[BKMGT]?[+-]?$/ {
+      name=$5; for (i=6; i<=NF; i++) name=name " " $i
+      printf "%.1f\t%.1f\t%s\t%s\t%s\n", mb($3), mb($4), $1, $2, ($1 in path ? path[$1] : name)
+    }'
+}
+
 capture_detailed_state() {
   local incident_dir="$1" phase="$2" detail
   detail="$incident_dir/${phase}-detail.txt"
@@ -1775,8 +1798,8 @@ capture_detailed_state() {
     vm_stat 2>&1
     print -r -- "--- swap ---"
     sysctl vm.swapusage 2>&1
-    print -r -- "--- top memory processes ---"
-    "$PS_BIN" -axo pid,ppid,%cpu,%mem,rss,state,etime,comm 2>&1 | sort -k5 -nr | head -n 80
+    print -r -- "--- top memory footprints ---"
+    capture_memory_footprints
     print -r -- "--- top CPU processes ---"
     "$PS_BIN" -axo pid,ppid,%cpu,%mem,rss,state,etime,comm 2>&1 | sort -k3 -nr | head -n 80
     print -r -- "--- power ---"
@@ -2147,6 +2170,7 @@ generate_incident_diagnosis() {
   local webkit_factor=0 background_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
   local network_path_classification="not-captured" network_samples=0 resource_metrics_status="available"
   local process_peak peak_pid="unknown" peak_cpu="unknown" peak_rss="unknown" peak_at="unknown" peak_executable="unknown" cpu_factor=0
+  local footprint_peak footprint_pid="unknown" footprint_mb="unknown" footprint_compressed="unknown" footprint_executable="unknown" footprint_factor=0 physical_mb
   timeline="$incident_dir/timeline.tsv"
   output="$incident_dir/diagnosis.txt"
   metrics="$(awk -F '\t' '
@@ -2214,6 +2238,14 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     [[ -n "$process_peak" ]] && IFS=$'\t' read -r peak_pid peak_cpu peak_rss peak_at peak_executable <<< "$process_peak"
   fi
 
+  footprint_peak="$(awk -F '\t' '
+    $1 == "footprint_mb" {rows=1; next}
+    /^--- / {rows=0}
+    rows && NF == 5 && $1+0 > peak {peak=$1+0; record=$3 "\t" $1 "\t" $2 "\t" $5}
+    END {if (record != "") print record}
+  ' "$incident_dir"/*-detail.txt(N) /dev/null 2>/dev/null)"
+  [[ -n "$footprint_peak" ]] && IFS=$'\t' read -r footprint_pid footprint_mb footprint_compressed footprint_executable <<< "$footprint_peak"
+
   if (( $(integer_value "$max_webkit_hot") >= WEBKIT_CPU_SAMPLE_THRESHOLD || $(integer_value "$max_safari") >= SAFARI_GROUP_MB_THRESHOLD )); then
     webkit_factor=1
     (( factor_count++ ))
@@ -2249,9 +2281,18 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     (( factor_count++ ))
     primary="observed-cpu-heavy-process"
   fi
+  # Paging makes unrelated processes look busy, so one process holding half of
+  # the physical memory outranks CPU evidence while memory is under pressure.
+  physical_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || print 0) / 1048576 ))
+  if (( memory_factor == 1 && physical_mb > 0 )) && is_number "$footprint_mb" && (( $(integer_value "$footprint_mb") >= physical_mb / 2 )); then
+    footprint_factor=1
+    primary="observed-memory-heavy-process"
+  fi
   if (( network_factor == 1 )); then
     primary="general-network-or-dns-problem"
     classification="network-failure-with-unproven-cause"
+  elif (( footprint_factor == 1 )); then
+    classification="observed-memory-heavy-process"
   elif (( cpu_factor == 1 )); then
     classification="observed-cpu-heavy-process"
   elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
@@ -2273,7 +2314,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "primary_suspect=$primary"
     if (( network_factor == 1 )); then
       print -r -- "confidence=low"
-    elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 && cpu_factor == 0 )); then
+    elif (( footprint_factor == 1 || (MACOS_WEBKIT_RESOURCE_FOUND == 1 && cpu_factor == 0) )); then
       print -r -- "confidence=high"
     elif (( MACOS_RESOURCE_FOUND == 1 )); then
       print -r -- "confidence=medium-high"
@@ -2286,6 +2327,10 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "observed_process_peak_rss_kb=$peak_rss"
     print -r -- "observed_process_peak_at=$peak_at"
     print -r -- "observed_process_peak_executable=$peak_executable"
+    print -r -- "observed_footprint_peak_pid=$footprint_pid"
+    print -r -- "observed_footprint_peak_mb=$footprint_mb"
+    print -r -- "observed_footprint_peak_compressed_mb=$footprint_compressed"
+    print -r -- "observed_footprint_peak_executable=$footprint_executable"
     print -r -- "process_peak_scope=one observed ps sample; CPU percent is per logical core; not proof of network causation"
     print -r -- "internet_probe_scope=cached between probes; short or destination-specific failures can be missed"
     if [[ -f "$incident_dir/system-log-capture-status.txt" ]]; then
@@ -2322,6 +2367,8 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     fi
     if [[ "$classification" == "network-failure-with-unproven-cause" ]]; then
       print -r -- "recommended_action=network-path-probe.txt의 DNS·TCP·기본 경로·VPN 증거를 비교. 동시 CPU 활동은 별도 관측이며 인터넷 장애 원인으로 확정하지 않음"
+    elif (( footprint_factor == 1 )); then
+      print -r -- "recommended_action=PID $footprint_pid ($footprint_executable)의 메모리 사용량이 물리 메모리의 절반 이상임. 필요한 작업인지 확인하고, 아니면 종료한 뒤 스왑과 부하 변화를 비교"
     elif (( cpu_factor == 1 )); then
       print -r -- "recommended_action=process-context.tsv의 peak 시점 PID·실행 파일과 같은 표본의 부모 관계를 확인. 해당 작업 종료 전후 부하를 비교; 팬 회전수·온도·인터넷 장애의 직접 원인은 별도 증거 필요"
     elif (( PID_DOMAIN_MATCH_FOUND == 1 && MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
