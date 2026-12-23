@@ -748,20 +748,25 @@ func executable(_ pid:Int32)->String {
     var buffer=[CChar](repeating:0,count:4096)
     return proc_pidpath(pid,&buffer,UInt32(buffer.count))>0 ? String(cString:buffer) : "-"
 }
+// The app a helper works for, such as Safari for a web content process or a
+// terminal for the commands started in it.
+let responsibleApp:(Int32)->Int32={
+    typealias Lookup=@convention(c) (Int32)->Int32
+    guard let symbol=dlsym(UnsafeMutableRawPointer(bitPattern:-2),"responsibility_get_pid_responsible_for_pid") else {return {$0}}
+    let lookup=unsafeBitCast(symbol,to:Lookup.self)
+    return {pid in let app=lookup(pid);return app>0 ? app:pid}
+}()
 func printFootprints() {
-    print(processUsage().map{"\($0.key) \($0.value.ri_phys_footprint/1024)"}.joined(separator:"\n"))
+    print(processUsage().map{"\($0.key) \($0.value.ri_phys_footprint/1024) \(responsibleApp($0.key))"}.joined(separator:"\n"))
 }
 func printDisk(_ seconds:Double) {
     let first=processUsage();Thread.sleep(forTimeInterval:seconds);let second=processUsage()
-    // The app a helper works for, such as Safari for a web content process.
-    typealias Responsible=@convention(c) (Int32)->Int32
-    let responsible=dlsym(UnsafeMutableRawPointer(bitPattern:-2),"responsibility_get_pid_responsible_for_pid").map{unsafeBitCast($0,to:Responsible.self)}
     func mb(_ n:UInt64)->String {String(format:"%.2f",Double(n)/1048576)}
     print("pid\tresponsible_pid\tread_mb\twritten_mb\tlifetime_read_mb\tlifetime_written_mb\texecutable")
     for (pid,now) in second.sorted(by:{$0.key<$1.key}) {
         let old=first[pid]?.ri_proc_start_abstime==now.ri_proc_start_abstime ? first[pid]:nil
         let read=now.ri_diskio_bytesread-(old?.ri_diskio_bytesread ?? now.ri_diskio_bytesread),written=now.ri_diskio_byteswritten-(old?.ri_diskio_byteswritten ?? now.ri_diskio_byteswritten)
-        print([String(pid),responsible.map{String($0(pid))} ?? "-",mb(read),mb(written),mb(now.ri_diskio_bytesread),mb(now.ri_diskio_byteswritten),executable(pid)].joined(separator:"\t"))
+        print([String(pid),String(responsibleApp(pid)),mb(read),mb(written),mb(now.ri_diskio_bytesread),mb(now.ri_diskio_byteswritten),executable(pid)].joined(separator:"\t"))
     }
 }
 let a=Array(CommandLine.arguments.dropFirst())

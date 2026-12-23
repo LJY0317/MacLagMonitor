@@ -54,7 +54,7 @@ source "$CONFIG_FILE"
 : "${WEBKIT_CPU_SAMPLE_THRESHOLD:=50}"
 : "${INCIDENT_MEMORY_FREE_PERCENT_THRESHOLD:=10}"
 : "${INCIDENT_COMPRESSOR_MB_THRESHOLD:=14336}"
-: "${INCIDENT_SAFARI_GROUP_MB_THRESHOLD:=14336}"
+: "${APP_MEMORY_PERCENT:=40}"
 : "${INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD:=8192}"
 : "${INCIDENT_WINDOWSERVER_CPU_THRESHOLD:=70}"
 : "${INCIDENT_WEBKIT_CPU_THRESHOLD:=80}"
@@ -102,7 +102,14 @@ TRIGGER_FLAGS=""
 SLEEP_PID=0
 LOG_CAPTURE_PID=0
 OWNS_PID_FILE=0
-typeset -gA SUSTAINED_SINCE SUSTAINED_REPORTED
+typeset -gA SUSTAINED_SINCE SUSTAINED_REPORTED APP_MEMORY_REPORTED
+PHYSICAL_MB=$(( $(sysctl -n hw.memsize 2>/dev/null || print 0) / 1048576 ))
+APP_MEMORY_NEW=0
+APP_MEMORY_PID=0
+APP_MEMORY_MB=0
+APP_MEMORY_NAME=""
+APP_MEMORY_LARGEST_MB=0
+APP_MEMORY_LARGEST_NAME=""
 SUSTAINED_LAST_EPOCH=0
 SUSTAINED_NEW=0
 SUSTAINED_PID=0
@@ -892,13 +899,53 @@ update_sustained_cpu() {
   SUSTAINED_REPORTED=("${(@kv)reported}")
 }
 
+# Memory is judged per app: a browser's tabs, an editor's helpers and commands
+# started in a terminal all count toward the app they work for. Each app is
+# reported once until it falls clearly below the limit.
+update_app_memory() {
+  local limit pid mb name largest_mb largest_name key
+  typeset -A reported
+  limit=$(( PHYSICAL_MB * APP_MEMORY_PERCENT / 100 ))
+  APP_MEMORY_NEW=0 APP_MEMORY_PID=0 APP_MEMORY_MB=0 APP_MEMORY_NAME="" APP_MEMORY_LARGEST_MB=0 APP_MEMORY_LARGEST_NAME=""
+  # Largest app first. Processes of other users have no footprint and stand alone.
+  while IFS=$'\t' read -r mb pid name largest_mb largest_name; do
+    [[ "$mb" == <-> ]] || continue
+    if (( APP_MEMORY_PID == 0 )); then
+      APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
+      APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
+    fi
+    key="$pid:$name"
+    if (( limit > 0 && mb >= limit )); then
+      if [[ -z "${APP_MEMORY_REPORTED[$key]:-}" && $APP_MEMORY_NEW == 0 ]]; then
+        APP_MEMORY_NEW=1 APP_MEMORY_PID=$pid APP_MEMORY_MB=$mb APP_MEMORY_NAME="$name"
+        APP_MEMORY_LARGEST_MB=$largest_mb APP_MEMORY_LARGEST_NAME="$largest_name"
+        reported[$key]=1
+      fi
+    fi
+    [[ -n "${APP_MEMORY_REPORTED[$key]:-}" ]] && (( mb >= limit * 4 / 5 )) && reported[$key]=1
+  done < <({ print -r -- "$1"; print -r -- "--- ps ---"; print -r -- "$PROCESS_SNAPSHOT_DATA"; } | awk '
+    $0 == "--- ps ---" {rows=1; next}
+    !rows {app[$1]=$3; next}
+    $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+      name=$6; for (i=7; i<=NF; i++) name=name " " $i
+      sub(/.*\//, "", name); names[$1]=name
+      owner=($1 in app) ? app[$1] : $1
+      total[owner]+=$4
+      if ($4+0 >= peak[owner]+0) {peak[owner]=$4; peak_name[owner]=name}
+    }
+    END {for (owner in total) printf "%d\t%s\t%s\t%d\t%s\n", total[owner]/1024, owner, (owner in names ? names[owner] : peak_name[owner]), peak[owner]/1024, peak_name[owner]}
+  ' | sort -nr | head -n 20)
+  APP_MEMORY_REPORTED=("${(@kv)reported}")
+}
+
 collect_process_metrics() {
-  local ps_data ps_exit valid_rows total_rows
+  local ps_data ps_exit valid_rows total_rows footprints
   ps_data="$("$PS_BIN" -axo pid=,ppid=,%cpu=,rss=,etime=,comm= 2>/dev/null)"
   ps_exit=$?
   # Replace RSS with footprint, which also counts compressed and swapped pages.
   # macOS exposes it only for the user's own processes; others keep their RSS.
-  ps_data="$({ "$NATIVE_BIN" footprints 2>/dev/null; print -r -- "--- ps ---"; print -r -- "$ps_data"; } | awk '
+  footprints="$("$NATIVE_BIN" footprints 2>/dev/null)"
+  ps_data="$({ print -r -- "$footprints"; print -r -- "--- ps ---"; print -r -- "$ps_data"; } | awk '
     $0 == "--- ps ---" {rows=1; next}
     !rows {footprint[$1]=$2; next}
     ($1 in footprint) && match($0, /^[ ]*[0-9]+[ ]+[0-9]+[ ]+[0-9.]+[ ]+/) {
@@ -979,6 +1026,7 @@ collect_process_metrics() {
     return 0
   fi
   update_sustained_cpu
+  update_app_memory "$footprints"
   if [[ "$SAFARI_PID" != "0" && "$SAFARI_START_ID" == <-> ]]; then
     local observation_epoch
     observation_epoch="$(epoch_now)"
@@ -1163,7 +1211,6 @@ determine_trigger_flags() {
   if [[ "${PROCESS_SNAPSHOT_STATUS:-unknown}" != "ok" ]]; then
     context_flags+=("process-snapshot-${PROCESS_SNAPSHOT_STATUS:-unknown}")
   else
-    (( $(integer_value "$SAFARI_GROUP_MB") >= SAFARI_GROUP_MB_THRESHOLD )) && context_flags+=("safari-high")
     (( $(integer_value "$WEBKIT_MAX_MB") >= WEBKIT_PROCESS_MB_THRESHOLD )) && context_flags+=("webkit-process-high")
     (( $(integer_value "$WINDOWSERVER_CPU") >= WINDOWSERVER_CPU_THRESHOLD )) && context_flags+=("windowserver-high")
     (( $(integer_value "$WEBKIT_HOT_CPU") >= WEBKIT_CPU_SAMPLE_THRESHOLD )) && context_flags+=("webkit-cpu-high")
@@ -1173,13 +1220,16 @@ determine_trigger_flags() {
 
     # Incident thresholds are intentionally much stricter so routine heavy use is
     # recorded as context without automatically starting a four-minute capture.
-    (( $(integer_value "$SAFARI_GROUP_MB") >= INCIDENT_SAFARI_GROUP_MB_THRESHOLD )) && trigger_flags+=("safari-high")
     (( $(integer_value "$WEBKIT_MAX_MB") >= INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD )) && trigger_flags+=("webkit-process-high")
     (( $(integer_value "$WINDOWSERVER_CPU") >= INCIDENT_WINDOWSERVER_CPU_THRESHOLD )) && trigger_flags+=("windowserver-high")
     (( $(integer_value "$WEBKIT_HOT_CPU") >= INCIDENT_WEBKIT_CPU_THRESHOLD )) && trigger_flags+=("webkit-cpu-high")
     if (( SUSTAINED_NEW == 1 )); then
       context_flags+=("sustained-cpu")
       trigger_flags+=("sustained-cpu")
+    fi
+    if (( APP_MEMORY_NEW == 1 )); then
+      context_flags+=("app-memory-high")
+      trigger_flags+=("app-memory-high")
     fi
   fi
   if [[ -n "${LOAD_1M:-}" ]] && (( $(integer_value "$LOAD_1M") >= LOGICAL_CPU_COUNT * SYSTEM_LOAD_PER_LOGICAL_CPU_THRESHOLD )); then
@@ -1205,7 +1255,7 @@ determine_trigger_flags() {
 }
 
 summary_header() {
-  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tsustained_cpu_pid\tsustained_cpu_pct\tsustained_cpu_minutes\tprocess_snapshot_status\tflags'
+  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tsustained_cpu_pid\tsustained_cpu_pct\tsustained_cpu_minutes\ttop_app_mb\ttop_app\tprocess_snapshot_status\tflags'
 }
 
 detection_header() {
@@ -1280,7 +1330,7 @@ collect_and_write_snapshot() {
     TRIGGER_FLAGS+="monitor-sample-stall"
   fi
   if [[ -n "$destination" ]]; then
-    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
+    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${APP_MEMORY_MB}${tab}${APP_MEMORY_NAME:-none}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
     ensure_tsv_header "$destination" "$(summary_header)" || return
     print -r -- "$line" >> "$destination"
   else
@@ -1873,7 +1923,7 @@ generate_incident_diagnosis() {
   local incident_dir="$1" reason="$2" timeline output output_tmp metrics
   local min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_content_filter max_webkit_count offline_seen
   local max_webkit_hot hot_pid hot_tab largest_tabs sustained factor_count=0 primary="unresolved"
-  local webkit_factor=0 safari_memory_factor=0 sustained_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
+  local webkit_factor=0 app_memory_factor=0 top_app_mb=0 top_app="unknown" sustained_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
   local network_path_classification="not-captured" network_samples=0 resource_metrics_status="available"
   local process_peak peak_pid="unknown" peak_cpu="unknown" peak_rss="unknown" peak_at="unknown" peak_executable="unknown" cpu_factor=0
   local footprint_peak footprint_pid="unknown" footprint_mb="unknown" footprint_compressed="unknown" footprint_executable="unknown" footprint_factor=0 physical_mb
@@ -1954,10 +2004,14 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     NF == 12 && ($1 in site) && $4+0 > size[$1] {size[$1]=$4+0}
     END {for (pid in size) printf "%.0fMB pid %s %s\n", size[pid], pid, site[pid]}
   ' "$incident_dir"/*-safari-tabs.tsv(N) "$incident_dir"/*-processes.tsv(N) /dev/null 2>/dev/null | sort -nr | head -n 5 | paste -sd ';' - | sed 's/;/; /g')"
-  if (( $(integer_value "$max_safari") >= INCIDENT_SAFARI_GROUP_MB_THRESHOLD )); then
-    safari_memory_factor=1
+  IFS=$'\t' read -r top_app_mb top_app <<< "$(awk -F '\t' '
+    NR == 1 {for (i=1;i<=NF;i++) c[$i]=i; next}
+    c["top_app_mb"] && $(c["top_app_mb"])+0 > peak {peak=$(c["top_app_mb"])+0; name=$(c["top_app"])}
+    END {printf "%d\t%s\n", peak, (name ? name : "unknown")}' "$timeline")"
+  if (( PHYSICAL_MB > 0 && top_app_mb >= PHYSICAL_MB * APP_MEMORY_PERCENT / 100 )); then
+    app_memory_factor=1
     (( factor_count++ ))
-    primary="safari-memory-growth"
+    primary="app-memory-growth"
   fi
   if (( $(integer_value "$max_webkit_hot") >= WEBKIT_CPU_SAMPLE_THRESHOLD )); then
     webkit_factor=1
@@ -1996,7 +2050,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
   fi
   # Paging makes unrelated processes look busy, so one process holding half of
   # the physical memory outranks CPU evidence while memory is under pressure.
-  physical_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || print 0) / 1048576 ))
+  physical_mb=$PHYSICAL_MB
   if (( memory_factor == 1 && physical_mb > 0 )) && is_number "$footprint_mb" && (( $(integer_value "$footprint_mb") >= physical_mb / 2 )); then
     footprint_factor=1
     primary="observed-memory-heavy-process"
@@ -2036,7 +2090,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     else
       print -r -- "confidence=$([[ "$primary" == "unresolved" ]] && print low || print medium)"
     fi
-    print -r -- "contributors=general_cpu:${cpu_factor},sustained_cpu:${sustained_factor},safari_webkit_cpu:${webkit_factor},safari_memory:${safari_memory_factor},memory:${memory_factor},windowserver:${display_factor},system_load:${load_factor},network:${network_factor}"
+    print -r -- "contributors=general_cpu:${cpu_factor},sustained_cpu:${sustained_factor},safari_webkit_cpu:${webkit_factor},app_memory:${app_memory_factor},memory:${memory_factor},windowserver:${display_factor},system_load:${load_factor},network:${network_factor}"
     print -r -- "observed_process_peak_pid=$peak_pid"
     print -r -- "observed_process_peak_cpu_pct=$peak_cpu"
     print -r -- "observed_process_peak_memory_kb=$peak_rss"
@@ -2055,6 +2109,8 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "network_valid_sample_count=$network_samples"
     print -r -- "network_path_classification=$network_path_classification"
     print -r -- "sustained_cpu=${sustained:-none}"
+    print -r -- "observed_top_app_mb=$top_app_mb"
+    print -r -- "observed_top_app=$top_app"
     print -r -- "hot_webkit_tab_domain=${hot_tab:-unknown}"
     print -r -- "largest_safari_tabs=${largest_tabs:-unknown}"
     print -r -- "macos_cpu_resource_report_found=$MACOS_RESOURCE_FOUND"
@@ -2072,7 +2128,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     elif (( footprint_factor == 1 )); then
       print -r -- "recommended_action=PID $footprint_pid ($footprint_executable)의 메모리 사용량이 물리 메모리의 절반 이상임. 필요한 작업인지 확인하고, 아니면 종료한 뒤 스왑과 부하 변화를 비교"
     elif (( sustained_factor == 1 )); then
-      print -r -- "recommended_action=$sustained 이(가) CPU 코어를 오래 점유함. 필요한 작업인지 확인하고, 아니면 종료하거나 앱을 업데이트. sustained-cpu 표본에서 멈춘 위치를 확인"
+      print -r -- "recommended_action=CPU 코어를 오래 점유한 프로세스: $sustained. 필요한 작업인지 확인하고, 아니면 종료하거나 앱을 업데이트. sustained-cpu 표본에서 멈춘 위치를 확인"
     elif (( cpu_factor == 1 )); then
       print -r -- "recommended_action=process-context.tsv의 peak 시점 PID·실행 파일과 같은 표본의 부모 관계를 확인. 해당 작업 종료 전후 부하를 비교; 팬 회전수·온도·인터넷 장애의 직접 원인은 별도 증거 필요"
     elif (( MACOS_WEBKIT_RESOURCE_FOUND == 1 )); then
@@ -2082,8 +2138,8 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
       print -r -- "recommended_action=Safari를 Command-Q로 재시작하고 hot-webkit 표본 시점의 도메인 후보를 비교; 재발 시 콘텐츠 필터 켬/끔 시험"
     elif (( webkit_factor == 1 )); then
       print -r -- "recommended_action=hot-webkit 표본과 같은 번호의 safari-tabs.tsv에서 앞에 보이던 탭을 확인하고, Safari 재시작 전후 및 탭 격리 비교"
-    elif (( safari_memory_factor == 1 )); then
-      print -r -- "recommended_action=Safari와 웹 콘텐츠의 실제 메모리가 ${max_safari}MB임. Safari를 Command-Q로 완전히 종료한 뒤 다시 열고, processes.tsv와 safari-tabs.tsv로 큰 탭을 비교"
+    elif (( app_memory_factor == 1 )); then
+      print -r -- "recommended_action=$top_app 앱과 하위 프로세스의 실제 메모리가 ${top_app_mb}MB임. 작업을 저장하고 앱을 완전히 종료한 뒤 다시 열고, processes.tsv로 큰 프로세스를 비교(Safari는 safari-tabs.tsv도 확인)"
     elif (( network_factor == 1 )); then
       print -r -- "recommended_action=network-path-probe.txt와 network-events.tsv를 함께 보고 공유기/WAN/DNS/호스트 포화 중 어느 구간이 실패했는지 확인"
     elif (( display_factor == 1 )); then
@@ -2253,8 +2309,14 @@ send_local_notification() {
   local reason="$1" message=""
   (( LOCAL_NOTIFICATION_ENABLED == 1 )) || return 0
   case ",$reason," in
-    *,sustained-cpu,*) message="${SUSTAINED_EXECUTABLE:t}이(가) ${SUSTAINED_MINUTES}분째 CPU를 ${SUSTAINED_CPU}% 쓰고 있습니다. 필요 없는 작업이면 종료하세요." ;;
-    *,safari-high,*) message="Safari가 메모리를 $(( $(integer_value "$SAFARI_GROUP_MB") / 1024 ))GB 쓰고 있습니다. 작성 중인 내용을 저장하고 Command-Q로 종료한 뒤 다시 여세요." ;;
+    *,sustained-cpu,*) message="${SUSTAINED_EXECUTABLE:t}: ${SUSTAINED_MINUTES}분째 CPU ${SUSTAINED_CPU}% 사용 중. 필요 없는 작업이면 종료하세요." ;;
+    *,app-memory-high,*)
+      message="${APP_MEMORY_NAME}: 메모리 $(( APP_MEMORY_MB / 1024 ))GB 사용 중."
+      if [[ "$APP_MEMORY_LARGEST_NAME" != "$APP_MEMORY_NAME" ]] && (( APP_MEMORY_LARGEST_MB * 2 >= APP_MEMORY_MB )); then
+        message+=" 대부분 하위 프로세스 ${APP_MEMORY_LARGEST_NAME}($(( APP_MEMORY_LARGEST_MB / 1024 ))GB)입니다."
+      fi
+      message+=" 작업을 저장하고 종료하거나 다시 여세요."
+      ;;
     *,os-memory-pressure-critical,*) message="메모리가 거의 찼습니다. 활성 상태 보기에서 메모리를 가장 많이 쓰는 앱을 확인하세요." ;;
     *) return 0 ;;
   esac
@@ -2299,6 +2361,7 @@ run_incident_capture() {
     print -r -- "incident_duration_seconds=$INCIDENT_DURATION_SECONDS"
     print -r -- "safari_tab_capture=$SAFARI_TAB_CAPTURE"
     print -r -- "trigger_sustained_cpu=pid:${SUSTAINED_PID},cpu_pct:${SUSTAINED_CPU},minutes:${SUSTAINED_MINUTES},executable:${SUSTAINED_EXECUTABLE:-none}"
+    print -r -- "trigger_app_memory=pid:${APP_MEMORY_PID},mb:${APP_MEMORY_MB},app:${APP_MEMORY_NAME:-none},largest:${APP_MEMORY_LARGEST_NAME:-none},largest_mb:${APP_MEMORY_LARGEST_MB}"
     print -r -- "trigger_webkit_max_pid=${WEBKIT_MAX_PID:-0}"
     print -r -- "trigger_webkit_hot_pid=${WEBKIT_HOT_PID:-0}"
     print -r -- "external_internet_checks=$INTERNET_CHECK_ENABLED"
@@ -2369,7 +2432,7 @@ mark_episode_flags() {
   [[ -s "$EPISODE_FILE" ]] && episodes=("${(@ps:\t:)${(f)"$(<"$EPISODE_FILE")"}}")
   for flag in "${(@s:,:)1}"; do
     case "$flag" in
-      ""|manual-test|internet-down|monitor-sample-stall|sustained-cpu|os-memory-pressure-critical) ;;
+      ""|manual-test|internet-down|monitor-sample-stall|sustained-cpu|app-memory-high|os-memory-pressure-critical) ;;
       *) [[ "${episodes[$flag]:-}" == 0 ]] || { episodes[$flag]=0; changed=1; } ;;
     esac
   done
@@ -2400,7 +2463,7 @@ handle_trigger_state() {
 
   for flag in "${(@k)present}"; do
     case "$flag" in
-      manual-test|internet-down|monitor-sample-stall|sustained-cpu) candidates+=("$flag"); immediate=1 ;;
+      manual-test|internet-down|monitor-sample-stall|sustained-cpu|app-memory-high) candidates+=("$flag"); immediate=1 ;;
       os-memory-pressure-critical)
         [[ -f "$STATE_DIR/episode-memory.active" ]] || { candidates+=("$flag"); immediate=1; }
         ;;
