@@ -2248,9 +2248,17 @@ generate_reboot_postmortem() {
   log_message "reboot-postmortem classification=$classification confidence=$confidence"
 }
 
+# Only conditions the user can act on. Each arrives once until it clears.
 send_local_notification() {
-  (( LOCAL_NOTIFICATION_ENABLED == 1 )) || return
-  osascript -e 'display notification "성능 이상 징후를 감지해 로컬 상세 기록을 시작했습니다." with title "MacLagMonitor"' >/dev/null 2>&1 || true
+  local reason="$1" message=""
+  (( LOCAL_NOTIFICATION_ENABLED == 1 )) || return 0
+  case ",$reason," in
+    *,sustained-cpu,*) message="${SUSTAINED_EXECUTABLE:t}이(가) ${SUSTAINED_MINUTES}분째 CPU를 ${SUSTAINED_CPU}% 쓰고 있습니다. 필요 없는 작업이면 종료하세요." ;;
+    *,safari-high,*) message="Safari가 메모리를 $(( $(integer_value "$SAFARI_GROUP_MB") / 1024 ))GB 쓰고 있습니다. 작성 중인 내용을 저장하고 Command-Q로 종료한 뒤 다시 여세요." ;;
+    *,os-memory-pressure-critical,*) message="메모리가 거의 찼습니다. 활성 상태 보기에서 메모리를 가장 많이 쓰는 앱을 확인하세요." ;;
+    *) return 0 ;;
+  esac
+  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "MacLagMonitor"' -e 'end run' "$message" >/dev/null 2>&1 || true
 }
 
 finalize_incident() {
@@ -2300,7 +2308,7 @@ run_incident_capture() {
   } >| "$CURRENT_INCIDENT_DIR/metadata.txt"
 
   log_message "incident-start id=$incident_id reason=$reason"
-  send_local_notification
+  send_local_notification "$reason"
   NETWORK_PATH_CLASSIFICATION="not-captured"
   NETWORK_PATH_GATEWAY_STATUS="unknown"
   NETWORK_PATH_EXTERNAL_STATUS="unknown"
