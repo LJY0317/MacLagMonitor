@@ -1599,17 +1599,14 @@ capture_detailed_state() {
 
 }
 
-# What fills the largest process of a large app: memory kinds, then object
-# classes. Comparing two captures shows what keeps growing. Counts only, no content.
+# Memory kinds of the largest process of a large app. Comparing two captures shows
+# what keeps growing. `heap` would add object classes but suspends the app meanwhile.
 capture_app_memory_detail() {
   local output="$1" pid="$2"
   (( pid > 0 )) || return 0
   {
     print -r -- "captured=$(timestamp) pid=$pid name=$APP_MEMORY_LARGEST_NAME uptime=$("$PS_BIN" -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"
-    print -r -- "--- memory by kind ---"
     /usr/bin/perl -e 'alarm shift; exec @ARGV' 20 /usr/bin/footprint "$pid" 2>/dev/null | head -n 30
-    print -r -- "--- objects by class: count, bytes, average, class ---"
-    /usr/bin/perl -e 'alarm shift; exec @ARGV' 40 /usr/bin/heap -s "$pid" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/' | head -n 400 | cut -c1-160
   } >| "$output"
 }
 
