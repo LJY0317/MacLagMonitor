@@ -44,6 +44,7 @@ maclagmonitor query sleep --last 7d --json
 maclagmonitor query sleep --events --last 30m --json
 maclagmonitor query battery --last 24h --json
 maclagmonitor query cpu --last 24h --limit 10 --json
+maclagmonitor query disk --last 24h --limit 10 --json
 maclagmonitor query memory --last 24h --json
 maclagmonitor query network --last 24h --json
 maclagmonitor query incidents --last 7d --json

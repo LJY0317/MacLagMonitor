@@ -443,10 +443,11 @@ func cpuResult(_ log:PowerLog,_ o:Options)->Row {
         for k in ["cpu_time","gpu_energy_nj","ane_energy_nj","bytesread","byteswritten","platform_idle_wakeups"] { if let v=number(row[k]),v>=0 {t[k,default:0]+=v*fraction} }
         totals[name]=t;used+=1
     }
-    let apps=totals.sorted{($0.value["cpu_time"] ?? 0)>($1.value["cpu_time"] ?? 0)}.prefix(o.limit).map{key,t -> Row in
+    let rank=o.topic=="disk" ? "byteswritten":"cpu_time"
+    let apps=totals.sorted{($0.value[rank] ?? 0)>($1.value[rank] ?? 0)}.prefix(o.limit).map{key,t -> Row in
         ["app_or_coalition":key,"cpu_seconds":numeric(t["cpu_time"]),"gpu_energy_j":numeric(t["gpu_energy_nj"].map{$0/1e9}),"ane_energy_j":numeric(t["ane_energy_nj"].map{$0/1e9}),"bytes_read":numeric(t["bytesread"]),"bytes_written":numeric(t["byteswritten"]),"platform_idle_wakeups":numeric(t["platform_idle_wakeups"])]
     }
-    return ["status":statusFor([s],usable:used>0),"source":s.info,"top":apps,"coalition_count":totals.count,"estimated":true,"notes":["PowerLog coalition intervals, not instantaneous process CPU. Partial interval values are prorated; unavailable apps/intervals are not zero."]]
+    return ["status":statusFor([s],usable:used>0),"source":s.info,"top":apps,"coalition_count":totals.count,"total_bytes_written":numeric(totals.values.compactMap{$0["byteswritten"]}.reduce(nil){($0 ?? 0)+$1}),"estimated":true,"notes":["kernel_task writes include swap and writes macOS does for other apps.","PowerLog coalition intervals, not instantaneous process CPU. Partial interval values are prorated; unavailable apps/intervals are not zero."]]
 }
 func memoryResult(_ log:PowerLog,_ o:Options)->Row {
     let s=log.series(memoryTable,required:["SwapUsedSize","MemoryPressureLevel"],optional:["FreeCount","CompressorPageCount","CompressedPageCount","WiredCount","PageIns","PageOuts"])
@@ -690,7 +691,7 @@ func runQuery(_ root:URL,_ args:[String]) throws {
     case "history":result=historicalResult(root,o)
     case "reports":result=reportsResult(o)
     case "logs":result=try logsResult(o)
-    case "sources","power","battery","sleep","cpu","memory","network","timeline":
+    case "sources","power","battery","sleep","cpu","disk","memory","network","timeline":
         let log=PowerLog(root:native,range:o.range)
         switch o.topic {
         case "sources":
@@ -703,7 +704,7 @@ func runQuery(_ root:URL,_ args:[String]) throws {
         case "sleep":
             result=powerResult(log,o,true)
             if o.events { result["sleep_events"] = sleepEventsResult(o) }
-        case "cpu":result=cpuResult(log,o)
+        case "cpu","disk":result=cpuResult(log,o)
         case "memory":result=memoryResult(log,o)
         case "network":result=networkResult(log,o,data)
         default:

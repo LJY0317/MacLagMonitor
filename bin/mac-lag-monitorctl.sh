@@ -25,7 +25,7 @@ Usage: maclagmonitor <command> [options]
 Read-only:
   status [--json]             Installed version, process, settings, recent detection
   sources [--last 7d] [--json]
-  query <power|battery|sleep|cpu|memory|network|incidents|timeline|history|logs|reports>
+  query <power|battery|sleep|cpu|disk|memory|network|incidents|timeline|history|logs|reports>
         [--last 24h | --from ISO8601 --to ISO8601]
         [--group-by hour|day] [--limit N] [--json]
         [--events]            With sleep only: show retained macOS wake, display and unlock events

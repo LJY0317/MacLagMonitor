@@ -18,6 +18,7 @@ base = 1767225600  # 2026-01-01T00:00:00Z
 power_table = "PLBatteryAgent_EventBackward_Adapter"
 battery_table = "PLBatteryAgent_EventBackward_Battery"
 sleep_table = "PLSleepWakeAgent_EventForward_PowerState"
+cpu_table = "PLCoalitionAgent_EventInterval_CoalitionInterval"
 idle_table = "PLSleepWakeAgent_EventForward_UserIdle"
 power = [
     (0, 10000, 0, 0, 0, 0),
@@ -37,6 +38,10 @@ battery = [
 sleep = [(0, 0, 6), (180, 1, 1), (240, 5, 0), (300, 0, 6)]
 idle = [(0, 0), (120, 1), (360, 0)]
 
+coalitions = [  # start, end, name, cpu seconds, bytes written
+    (180, 240, "busy", 50, 100), (240, 300, "writer", 1, 9000), (400, 440, "writer", 1, 1000),
+]
+
 def database(path, lo, hi):
     with sqlite3.connect(path) as c:
         c.execute(f"CREATE TABLE {power_table}(timestamp REAL,SystemLoad INTEGER,AccumulatedSystemLoad INTEGER,SystemLoadAccumulatorCount INTEGER,AccumulatedSystemPowerIn INTEGER,SystemPowerInAccumulatorCount INTEGER,PowerTelemetryErrorCount INTEGER)")
@@ -49,6 +54,8 @@ def database(path, lo, hi):
         c.executemany(f"INSERT INTO {sleep_table} VALUES(?,?,?)", [(base+t,s,e) for t,s,e in sleep if lo <= t <= hi])
         c.execute(f"CREATE TABLE {idle_table}(timestamp REAL,Idle INTEGER)")
         c.executemany(f"INSERT INTO {idle_table} VALUES(?,?)", [(base+t,s) for t,s in idle if lo <= t <= hi])
+        c.execute(f"CREATE TABLE {cpu_table}(timestamp REAL,timestampEnd REAL,LaunchdName TEXT,cpu_time REAL,byteswritten INTEGER)")
+        c.executemany(f"INSERT INTO {cpu_table} VALUES(?,?,?,?,?)", [(base+a,base+b,n,cpu,w) for a,b,n,cpu,w in coalitions if lo <= a and hi > 180])
 
 with tempfile.TemporaryDirectory(prefix="maclagmonitor-test-") as d:
     root = Path(d)
@@ -82,8 +89,12 @@ with tempfile.TemporaryDirectory(prefix="maclagmonitor-test-") as d:
     assert {s["state"] for s in p["states"]} >= {"awake_active", "awake_idle", "sleep", "dark_wake"}
     assert sum(s["duration_seconds"] for s in p["states"]) == 420
     assert p["point_samples"]["max_observed_system_load_w"] == 10
+    disk = query("disk", "--limit", "1")
+    assert [x["app_or_coalition"] for x in disk["top"]] == ["writer"], disk
+    assert disk["total_bytes_written"] == 9600, disk  # last interval is half outside the range
+    assert query("cpu", "--limit", "1")["top"][0]["app_or_coalition"] == "busy"
     missing = query("power", source=dict(env, MLM_POWERLOG_ROOT=str(root / "missing")))
     assert missing["status"] == "unavailable"
     assert missing["summary"]["system_load"]["energy_wh"] is None
     assert before == {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
-print("PASS: archive overlap, signed input artifact, reset, battery direction, state durations, missing intervals, read-only query")
+print("PASS: archive overlap, signed input artifact, reset, battery direction, state durations, missing intervals, disk write ranking, read-only query")

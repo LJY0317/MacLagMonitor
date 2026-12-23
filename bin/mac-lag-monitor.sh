@@ -55,6 +55,7 @@ source "$CONFIG_FILE"
 : "${INCIDENT_MEMORY_FREE_PERCENT_THRESHOLD:=10}"
 : "${INCIDENT_COMPRESSOR_MB_THRESHOLD:=14336}"
 : "${APP_MEMORY_PERCENT:=40}"
+: "${INCIDENT_SWAP_WRITE_MB_PER_SECOND:=20}"
 : "${INCIDENT_WEBKIT_PROCESS_MB_THRESHOLD:=8192}"
 : "${INCIDENT_WINDOWSERVER_CPU_THRESHOLD:=70}"
 : "${INCIDENT_WEBKIT_CPU_THRESHOLD:=80}"
@@ -114,6 +115,9 @@ APP_MEMORY_LARGEST_MB=0
 APP_MEMORY_LARGEST_PID=0
 APP_MEMORY_LARGEST_NAME=""
 SUSTAINED_LAST_EPOCH=0
+SWAP_WRITE_TOTAL_MB=""
+SWAP_WRITE_EPOCH=0
+SWAP_WRITE_MB_S=unknown
 SUSTAINED_NEW=0
 SUSTAINED_KEY=""
 SUSTAINED_PID=0
@@ -841,22 +845,36 @@ capture_pending_network_recovery() {
   fi
 }
 
+# macOS counts swapped-out pages since boot. The same vm_stat output that gives
+# the compressor size therefore also gives the average swap write rate, at no cost.
+update_swap_writes() {
+  local total="$1" now previous="$SWAP_WRITE_TOTAL_MB" since="$SWAP_WRITE_EPOCH"
+  SWAP_WRITE_MB_S=unknown
+  is_number "$total" || return 0
+  now="$(epoch_now)"
+  SWAP_WRITE_TOTAL_MB="$total" SWAP_WRITE_EPOCH="$now"
+  is_number "$previous" && (( now > since && total >= previous )) || return 0
+  SWAP_WRITE_MB_S="$(printf '%.1f' $(( (total - previous) / (now - since) )))"
+}
+
 collect_vm_metrics() {
-  local detailed="${1:-1}" vm pressure swap_line
+  local detailed="${1:-1}" vm pressure swap_line swapouts_mb
   vm="$(vm_stat 2>/dev/null)"
-  read -r VM_FREE_MB COMPRESSOR_MB COMPRESSED_LOGICAL_MB <<< "$(print -r -- "$vm" | awk '
+  read -r VM_FREE_MB COMPRESSOR_MB COMPRESSED_LOGICAL_MB swapouts_mb <<< "$(print -r -- "$vm" | awk '
     /page size of/ {gsub(/[^0-9]/,"",$8); p=$8}
     /Pages free:/ {gsub(/\./,"",$3); f=$3}
     /Pages speculative:/ {gsub(/\./,"",$3); s=$3}
     /Pages occupied by compressor:/ {gsub(/\./,"",$5); c=$5}
     /Pages stored in compressor:/ {gsub(/\./,"",$5); l=$5}
+    /^Swapouts:/ {gsub(/\./,"",$2); w=$2}
     END {
       if (!p || f == "" || s == "" || c == "" || l == "") {
-        print "unknown unknown unknown"
+        print "unknown unknown unknown unknown"
       } else {
-        printf "%.1f %.1f %.1f\n", (f+s)*p/1048576, c*p/1048576, l*p/1048576
+        printf "%.1f %.1f %.1f %s\n", (f+s)*p/1048576, c*p/1048576, l*p/1048576, (w == "" ? "unknown" : sprintf("%.1f", w*p/1048576))
       }
     }')"
+  update_swap_writes "$swapouts_mb"
 
   if (( detailed == 0 )); then
     MEMORY_FREE_PERCENT=unknown; VM_FREE_MB=unknown
@@ -1212,6 +1230,10 @@ determine_trigger_flags() {
   is_number "${COMPRESSOR_MB:-unknown}" && (( $(integer_value "$COMPRESSOR_MB") >= COMPRESSOR_MB_THRESHOLD )) && context_flags+=("compressor-high")
   is_number "${MEMORY_FREE_PERCENT:-unknown}" && (( $(integer_value "$MEMORY_FREE_PERCENT") <= INCIDENT_MEMORY_FREE_PERCENT_THRESHOLD )) && trigger_flags+=("memory-pressure")
   is_number "${COMPRESSOR_MB:-unknown}" && (( $(integer_value "$COMPRESSOR_MB") >= INCIDENT_COMPRESSOR_MB_THRESHOLD )) && trigger_flags+=("compressor-high")
+  if is_number "${SWAP_WRITE_MB_S:-unknown}" && (( SWAP_WRITE_MB_S >= INCIDENT_SWAP_WRITE_MB_PER_SECOND )); then
+    context_flags+=("swap-writes-high")
+    trigger_flags+=("swap-writes-high")
+  fi
   if [[ "${PROCESS_SNAPSHOT_STATUS:-unknown}" != "ok" ]]; then
     context_flags+=("process-snapshot-${PROCESS_SNAPSHOT_STATUS:-unknown}")
   else
@@ -1259,11 +1281,11 @@ determine_trigger_flags() {
 }
 
 summary_header() {
-  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tsustained_cpu_pid\tsustained_cpu_pct\tsustained_cpu_minutes\ttop_app_mb\ttop_app\tprocess_snapshot_status\tflags'
+  print -r -- $'timestamp\tpower\tinterval_sec\tmemory_pressure_free_pct\tvm_free_mb\tcompressor_physical_mb\tcompressor_logical_mb\tswap_used_mb\tload_1m\tsafari_and_all_webkit_group_mb\tall_webkit_webcontent_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twindowserver_mb\taux_app_1_mb\taux_app_2_mb\twatched_process_count\twatched_process_cpu_pct\twatched_process_rss_mb\twatched_process_hot_cpu_pct\twatched_process_hot_pid\twatched_process_hot_rss_mb\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tsafari_uptime\tall_webkit_webcontent_count\tcontent_filter_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twebkit_hot_mb\tsustained_cpu_pid\tsustained_cpu_pct\tsustained_cpu_minutes\ttop_app_mb\ttop_app\tswap_write_mb_s\tprocess_snapshot_status\tflags'
 }
 
 detection_header() {
-  print -r -- $'timestamp\tpower\tinterval_sec\tcompressor_physical_mb\tload_1m\tsafari_and_all_webkit_group_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twatch_process_hot_pid\twatch_process_hot_cpu_pct\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tprocess_snapshot_status\tflags'
+  print -r -- $'timestamp\tpower\tinterval_sec\tcompressor_physical_mb\tload_1m\tsafari_and_all_webkit_group_mb\twebkit_max_mb\twebkit_max_pid\twindowserver_cpu_pct\twebkit_hot_cpu_pct\twebkit_hot_pid\twatch_process_hot_pid\twatch_process_hot_cpu_pct\tnetwork_state\tinternet_state\tdns_state\tinternet_latency_ms\tinternet_probe_codes\tinternet_last_success\toutage_started\tsafari_pid\tswap_write_mb_s\tprocess_snapshot_status\tflags'
 }
 
 ensure_summary_header() {
@@ -1334,11 +1356,11 @@ collect_and_write_snapshot() {
     TRIGGER_FLAGS+="monitor-sample-stall"
   fi
   if [[ -n "$destination" ]]; then
-    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${APP_MEMORY_MB}${tab}${APP_MEMORY_NAME:-none}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
+    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${APP_MEMORY_MB}${tab}${APP_MEMORY_NAME:-none}${tab}${SWAP_WRITE_MB_S}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
     ensure_tsv_header "$destination" "$(summary_header)" || return
     print -r -- "$line" >> "$destination"
   else
-    line="${captured_at}${tab}${power}${tab}${interval}${tab}${COMPRESSOR_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
+    line="${captured_at}${tab}${power}${tab}${interval}${tab}${COMPRESSOR_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SWAP_WRITE_MB_S}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
     ensure_summary_header
     print -r -- "$line" >> "$SUMMARY_FILE"
     cutoff="$(date -r $(( $(epoch_now) - PRE_TRIGGER_MINUTES * 60 )) '+%Y-%m-%dT%H:%M:%S%z')"
@@ -1762,7 +1784,7 @@ capture_recent_system_logs_if_relevant() {
   [[ -f "$incident_dir/network-path-probe.txt" ]] && trigger_reason+=",internet-down"
 
   case ",$trigger_reason," in
-    *",manual-test,"*|*",monitor-sample-stall,"*|*",memory-pressure,"*|*",os-memory-pressure-critical,"*|*",compressor-high,"*|*",sustained-cpu,"*|*",webkit-cpu-high,"*|*",mediaanalysisd-high,"*|*",mobileassetd-high,"*|*",replayd-high,"*|*",system-load-high,"*)
+    *",manual-test,"*|*",monitor-sample-stall,"*|*",memory-pressure,"*|*",os-memory-pressure-critical,"*|*",compressor-high,"*|*",swap-writes-high,"*|*",sustained-cpu,"*|*",webkit-cpu-high,"*|*",mediaanalysisd-high,"*|*",mobileassetd-high,"*|*",replayd-high,"*|*",system-load-high,"*)
       capture_recent_system_logs "$incident_dir" "$incident_start_epoch" "$incident_end_epoch"
       ;;
     *",internet-down,"*)
@@ -1938,7 +1960,7 @@ generate_incident_diagnosis() {
   local incident_dir="$1" reason="$2" timeline output output_tmp metrics
   local min_free max_compressor max_swap max_load max_safari max_webkit max_ws max_content_filter max_webkit_count offline_seen
   local max_webkit_hot hot_pid hot_tab largest_tabs sustained factor_count=0 primary="unresolved"
-  local webkit_factor=0 app_memory_factor=0 top_app_mb=0 top_app="unknown" sustained_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
+  local max_swap_write=0 webkit_factor=0 app_memory_factor=0 top_app_mb=0 top_app="unknown" sustained_factor=0 memory_factor=0 display_factor=0 network_factor=0 load_factor=0 classification
   local network_path_classification="not-captured" network_samples=0 resource_metrics_status="available"
   local process_peak peak_pid="unknown" peak_cpu="unknown" peak_rss="unknown" peak_at="unknown" peak_executable="unknown" cpu_factor=0
   local footprint_peak footprint_pid="unknown" footprint_mb="unknown" footprint_compressed="unknown" footprint_executable="unknown" footprint_factor=0 physical_mb
@@ -2023,6 +2045,10 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     NR == 1 {for (i=1;i<=NF;i++) c[$i]=i; next}
     c["top_app_mb"] && $(c["top_app_mb"])+0 > peak {peak=$(c["top_app_mb"])+0; name=$(c["top_app"])}
     END {printf "%d\t%s\n", peak, (name ? name : "unknown")}' "$timeline")"
+  max_swap_write="$(awk -F '\t' '
+    NR == 1 {for (i=1;i<=NF;i++) c[$i]=i; next}
+    c["swap_write_mb_s"] && $(c["swap_write_mb_s"])+0 > peak {peak=$(c["swap_write_mb_s"])+0}
+    END {printf "%.1f\n", peak}' "$timeline")"
   if (( PHYSICAL_MB > 0 && top_app_mb >= PHYSICAL_MB * APP_MEMORY_PERCENT / 100 )); then
     app_memory_factor=1
     (( factor_count++ ))
@@ -2033,7 +2059,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     (( factor_count++ ))
     primary="safari-webkit-hot-content"
   fi
-  if { is_number "$min_free" && (( $(integer_value "$min_free") <= MEMORY_FREE_PERCENT_THRESHOLD )); } || (( $(integer_value "$max_compressor") >= COMPRESSOR_MB_THRESHOLD )); then
+  if { is_number "$min_free" && (( $(integer_value "$min_free") <= MEMORY_FREE_PERCENT_THRESHOLD )); } || (( $(integer_value "$max_compressor") >= COMPRESSOR_MB_THRESHOLD || max_swap_write >= INCIDENT_SWAP_WRITE_MB_PER_SECOND )); then
     memory_factor=1
     (( factor_count++ ))
     [[ "$primary" == "unresolved" ]] && primary="memory-compression-pressure"
@@ -2124,6 +2150,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     print -r -- "network_valid_sample_count=$network_samples"
     print -r -- "network_path_classification=$network_path_classification"
     print -r -- "sustained_cpu=${sustained:-none}"
+    print -r -- "observed_max_swap_write_mb_s=$max_swap_write"
     print -r -- "observed_top_app_mb=$top_app_mb"
     print -r -- "observed_top_app=$top_app"
     print -r -- "hot_webkit_tab_domain=${hot_tab:-unknown}"
@@ -2332,6 +2359,7 @@ send_local_notification() {
       fi
       message+=" 작업을 저장하고 종료하거나 다시 여세요."
       ;;
+    *,swap-writes-high,*) message="메모리가 모자라 디스크에 초당 ${SWAP_WRITE_MB_S%.*}MB씩 쓰고 있습니다. 지금 가장 큰 앱은 ${APP_MEMORY_NAME}($(( APP_MEMORY_MB / 1024 ))GB)입니다. 필요 없는 앱을 종료하세요." ;;
     *,os-memory-pressure-critical,*) message="메모리가 거의 찼습니다. 활성 상태 보기에서 메모리를 가장 많이 쓰는 앱을 확인하세요." ;;
     *) return 0 ;;
   esac
@@ -2377,6 +2405,7 @@ run_incident_capture() {
     print -r -- "safari_tab_capture=$SAFARI_TAB_CAPTURE"
     print -r -- "trigger_sustained_cpu=pid:${SUSTAINED_PID},cpu_pct:${SUSTAINED_CPU},minutes:${SUSTAINED_MINUTES},executable:${SUSTAINED_EXECUTABLE:-none}"
     print -r -- "trigger_app_memory=pid:${APP_MEMORY_PID},mb:${APP_MEMORY_MB},app:${APP_MEMORY_NAME:-none},largest:${APP_MEMORY_LARGEST_NAME:-none},largest_mb:${APP_MEMORY_LARGEST_MB}"
+    print -r -- "trigger_swap_write_mb_s=$SWAP_WRITE_MB_S"
     print -r -- "trigger_webkit_max_pid=${WEBKIT_MAX_PID:-0}"
     print -r -- "trigger_webkit_hot_pid=${WEBKIT_HOT_PID:-0}"
     print -r -- "external_internet_checks=$INTERNET_CHECK_ENABLED"
