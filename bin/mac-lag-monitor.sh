@@ -949,15 +949,43 @@ update_app_memory() {
     $0 == "--- ps ---" {rows=1; next}
     !rows {app[$1]=$3; next}
     $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
-      name=$6; for (i=7; i<=NF; i++) name=name " " $i
-      sub(/.*\//, "", name); names[$1]=name
+      path=$6; for (i=7; i<=NF; i++) path=path " " $i
+      # A helper inside an app bundle is that app. Web content belongs to the app showing it.
+      name=path
+      if (match(name, /[^\/]+\.app\//)) name=substr(name, RSTART, RLENGTH-5)
+      else sub(/.*\//, "", name)
+      names[$1]=name
       owner=($1 in app) ? app[$1] : $1
+      if (name ~ /^com\.apple\.WebKit\./ && owner != $1) name=""
       total[owner]+=$4
-      if ($4+0 >= peak[owner]+0) {peak[owner]=$4; peak_pid[owner]=$1; peak_name[owner]=name}
+      part[owner,name]+=$4
+      if ($4+0 >= peak[owner,name]+0) {peak[owner,name]=$4; peak_pid[owner,name]=$1}
     }
-    END {for (owner in total) printf "%d\t%s\t%s\t%d\t%s\t%s\n", total[owner]/1024, owner, (owner in names ? names[owner] : peak_name[owner]), peak[owner]/1024, peak_pid[owner], peak_name[owner]}
+    END {
+      # Several processes of one program count together.
+      for (key in part) {
+        split(key, k, SUBSEP); owner=k[1]; name=k[2]
+        if (name == "" && owner in names) {name=names[owner]; part[owner,name]+=part[key]
+          if (peak[key]+0 >= peak[owner,name]+0) {peak[owner,name]=peak[key]; peak_pid[owner,name]=peak_pid[key]}
+          delete part[key]}
+      }
+      for (key in part) {
+        split(key, k, SUBSEP); owner=k[1]
+        if (part[key]+0 >= most[owner]+0) {most[owner]=part[key]; main_name[owner]=k[2]; main_pid[owner]=peak_pid[key]}
+      }
+      for (owner in total) printf "%d\t%s\t%s\t%d\t%s\t%s\n", total[owner]/1024, owner, (owner in names ? names[owner] : main_name[owner]), most[owner]/1024, main_pid[owner], main_name[owner]
+    }
   ' | sort -nr | head -n 20)
   APP_MEMORY_REPORTED=("${(@kv)reported}")
+}
+
+# The program holding the memory, which may be one that another app started.
+app_memory_label() {
+  if [[ "$APP_MEMORY_LARGEST_NAME" != "$APP_MEMORY_NAME" ]] && (( APP_MEMORY_LARGEST_MB * 2 >= APP_MEMORY_MB )); then
+    print -r -- "${APP_MEMORY_LARGEST_NAME}(${APP_MEMORY_NAME}에서 실행)"
+  else
+    print -r -- "$APP_MEMORY_NAME"
+  fi
 }
 
 collect_process_metrics() {
@@ -1356,7 +1384,7 @@ collect_and_write_snapshot() {
     TRIGGER_FLAGS+="monitor-sample-stall"
   fi
   if [[ -n "$destination" ]]; then
-    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${APP_MEMORY_MB}${tab}${APP_MEMORY_NAME:-none}${tab}${SWAP_WRITE_MB_S}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
+    line="${captured_at}${tab}${power}${tab}${interval}${tab}${MEMORY_FREE_PERCENT}${tab}${VM_FREE_MB}${tab}${COMPRESSOR_MB}${tab}${COMPRESSED_LOGICAL_MB}${tab}${SWAP_USED_MB}${tab}${load1}${tab}${SAFARI_GROUP_MB}${tab}${WEBKIT_TOTAL_MB}${tab}${WEBKIT_MAX_MB}${tab}${WEBKIT_MAX_PID}${tab}${WINDOWSERVER_CPU}${tab}${WINDOWSERVER_MB}${tab}${AUX_APP_1_MB}${tab}${AUX_APP_2_MB}${tab}${WATCH_PROCESS_COUNT}${tab}${WATCH_PROCESS_CPU}${tab}${WATCH_PROCESS_MB}${tab}${WATCH_PROCESS_HOT_CPU}${tab}${WATCH_PROCESS_HOT_PID}${tab}${WATCH_PROCESS_HOT_MB}${tab}${network}${tab}${INTERNET_STATE}${tab}${DNS_STATE}${tab}${INTERNET_LATENCY_MS}${tab}${INTERNET_PROBE_CODES}${tab}${INTERNET_LAST_SUCCESS}${tab}${INTERNET_OUTAGE_STARTED}${tab}${SAFARI_PID}${tab}${SAFARI_UPTIME}${tab}${WEBKIT_PROCESS_COUNT}${tab}${CONTENT_FILTER_CPU}${tab}${WEBKIT_HOT_CPU}${tab}${WEBKIT_HOT_PID}${tab}${WEBKIT_HOT_MB}${tab}${SUSTAINED_PID}${tab}${SUSTAINED_CPU}${tab}${SUSTAINED_MINUTES}${tab}${APP_MEMORY_MB}${tab}$(app_memory_label)${tab}${SWAP_WRITE_MB_S}${tab}${PROCESS_SNAPSHOT_STATUS}${tab}${CONTEXT_FLAGS}"
     ensure_tsv_header "$destination" "$(summary_header)" || return
     print -r -- "$line" >> "$destination"
   else
@@ -1627,7 +1655,7 @@ capture_app_memory_detail() {
   local output="$1" pid="$2"
   (( pid > 0 )) || return 0
   {
-    print -r -- "captured=$(timestamp) pid=$pid name=$APP_MEMORY_LARGEST_NAME uptime=$("$PS_BIN" -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"
+    print -r -- "captured=$(timestamp) pid=$pid name=${"$("$PS_BIN" -o comm= -p "$pid" 2>/dev/null)":t} uptime=$("$PS_BIN" -o etime= -p "$pid" 2>/dev/null | tr -d ' ')"
     /usr/bin/perl -e 'alarm shift; exec @ARGV' 20 /usr/bin/footprint "$pid" 2>/dev/null | head -n 30
   } >| "$output"
 }
@@ -2181,7 +2209,7 @@ NR == 1 {columns=NF; for (i=1;i<=NF;i++) col[$i]=i; next}
     elif (( webkit_factor == 1 )); then
       print -r -- "recommended_action=hot-webkit 표본과 같은 번호의 safari-tabs.tsv에서 앞에 보이던 탭을 확인하고, Safari 재시작 전후 및 탭 격리 비교"
     elif (( app_memory_factor == 1 )); then
-      print -r -- "recommended_action=$top_app 앱과 하위 프로세스의 실제 메모리가 ${top_app_mb}MB임. 작업을 저장하고 앱을 완전히 종료한 뒤 다시 열고, processes.tsv로 큰 프로세스를 비교(Safari는 safari-tabs.tsv도 확인)"
+      print -r -- "recommended_action=$top_app 및 관련 프로세스의 실제 메모리가 ${top_app_mb}MB임. 작업을 저장하고 그 앱을 완전히 종료한 뒤 다시 열고, processes.tsv로 큰 프로세스를 비교(Safari는 safari-tabs.tsv도 확인)"
     elif (( network_factor == 1 )); then
       print -r -- "recommended_action=network-path-probe.txt와 network-events.tsv를 함께 보고 공유기/WAN/DNS/호스트 포화 중 어느 구간이 실패했는지 확인"
     elif (( display_factor == 1 )); then
@@ -2353,13 +2381,9 @@ send_local_notification() {
   case ",$reason," in
     *,sustained-cpu,*) message="${SUSTAINED_EXECUTABLE:t}: ${SUSTAINED_MINUTES}분째 CPU ${SUSTAINED_CPU}% 사용 중. 필요 없는 작업이면 종료하세요." ;;
     *,app-memory-high,*)
-      message="${APP_MEMORY_NAME}: 메모리 $(( APP_MEMORY_MB / 1024 ))GB 사용 중."
-      if [[ "$APP_MEMORY_LARGEST_NAME" != "$APP_MEMORY_NAME" ]] && (( APP_MEMORY_LARGEST_MB * 2 >= APP_MEMORY_MB )); then
-        message+=" 대부분 하위 프로세스 ${APP_MEMORY_LARGEST_NAME}($(( APP_MEMORY_LARGEST_MB / 1024 ))GB)입니다."
-      fi
-      message+=" 작업을 저장하고 종료하거나 다시 여세요."
+      message="$(app_memory_label): 메모리 $(( APP_MEMORY_MB / 1024 ))GB 사용 중. 작업을 저장하고 종료하거나 다시 여세요."
       ;;
-    *,swap-writes-high,*) message="메모리가 모자라 디스크에 초당 ${SWAP_WRITE_MB_S%.*}MB씩 쓰고 있습니다. 지금 가장 큰 앱은 ${APP_MEMORY_NAME}($(( APP_MEMORY_MB / 1024 ))GB)입니다. 필요 없는 앱을 종료하세요." ;;
+    *,swap-writes-high,*) message="메모리가 모자라 디스크에 초당 ${SWAP_WRITE_MB_S%.*}MB씩 쓰고 있습니다. 지금 가장 큰 앱은 $(app_memory_label), $(( APP_MEMORY_MB / 1024 ))GB입니다. 필요 없는 앱을 종료하세요." ;;
     *,os-memory-pressure-critical,*) message="메모리가 거의 찼습니다. 활성 상태 보기에서 메모리를 가장 많이 쓰는 앱을 확인하세요." ;;
     *) return 0 ;;
   esac
